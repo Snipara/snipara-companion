@@ -1708,3 +1708,23 @@ test("impact links tests by name prefix and by a path string literal", () => {
     "test/widget-runner.test.js",
   ]);
 });
+
+test("local overlay maps all JavaScript formats and parses JSX with the compiler API", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-javascript-overlay-"));
+  try {
+    for (const extension of ["js", "jsx", "mjs", "cjs"]) {
+      fs.writeFileSync(
+        path.join(dir, `component.${extension}`),
+        extension === "jsx"
+          ? "export function Component() { return <div />; }\n"
+          : "export function helper() { return 1; }\n"
+      );
+    }
+    const manifest = buildLocalCodeOverlay({ cwd: dir, mode: "working_tree" });
+    assert.equal(manifest.files.length, 4);
+    assert.ok(manifest.files.every((file) => file.language === "javascript"));
+    assert.equal(manifest.symbols.filter((symbol) => symbol.kind === "function").length, 4);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -6683,7 +6683,7 @@ function parseDirtyFileFromStatusLine(line: string): string | undefined {
 }
 
 function isLocalImpactCodeFile(filePath: string): boolean {
-  return [".ts", ".tsx", ".mts", ".cts", ".py", ".pyi", ".go"].includes(path.extname(filePath));
+  return [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".go"].includes(path.extname(filePath));
 }
 
 function completedWorkflowPhasesForImpact(
@@ -9318,6 +9318,8 @@ const CODE_SOURCE_EXTENSIONS = new Set([
   ".java",
   ".js",
   ".jsx",
+  ".mjs",
+  ".cjs",
   ".kt",
   ".php",
   ".py",

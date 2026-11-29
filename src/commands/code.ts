@@ -50,7 +50,7 @@ export interface LocalCodeOverlayOptions {
 
 export interface LocalCodeOverlayFile {
   path: string;
-  language: "typescript" | "python" | "go";
+  language: "typescript" | "python" | "go" | "javascript";
   sizeBytes: number;
   sha256: string;
   symbolCount: number;
@@ -456,6 +456,10 @@ const SUPPORTED_EXTENSIONS = new Map<string, LocalCodeOverlayFile["language"]>([
   [".py", "python"],
   [".pyi", "python"],
   [".go", "go"],
+  [".js", "javascript"],
+  [".jsx", "javascript"],
+  [".mjs", "javascript"],
+  [".cjs", "javascript"],
 ]);
 
 const DEFAULT_MAX_FILES = 5000;
@@ -959,6 +963,8 @@ interface ExtractedLocalCode {
 }
 
 function typeScriptScriptKind(filePath: string): ts.ScriptKind {
+  if (filePath.endsWith(".jsx")) return ts.ScriptKind.JSX;
+  if (/\.(?:js|mjs|cjs)$/.test(filePath)) return ts.ScriptKind.JS;
   if (filePath.endsWith(".tsx")) return ts.ScriptKind.TSX;
   if (filePath.endsWith(".mts")) return ts.ScriptKind.TS;
   if (filePath.endsWith(".cts")) return ts.ScriptKind.TS;
@@ -1324,6 +1330,7 @@ function extractCode(
 ): ExtractedLocalCode {
   switch (language) {
     case "typescript":
+    case "javascript":
       return extractTypeScript(content, filePath);
     case "python":
       return extractPython(content, filePath);
