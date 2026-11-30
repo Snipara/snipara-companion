@@ -34,7 +34,7 @@ The first command is:
   npx -y snipara-companion impact src/auth/session.ts --source local
 
 It builds a local code overlay from the current checkout and prints bounded
-transitive impact chains and explainable risk. TypeScript gets compiler-AST
+transitive impact chains and explainable risk. TypeScript and JavaScript get compiler-AST
 calls/references/imports; Python and Go use import fallback. No account, init,
 or hosted graph is required for that path.
 
@@ -60,8 +60,8 @@ I built a local CLI for the first minute of an AI coding session:
 
   npx -y snipara-companion impact src/auth/session.ts --source local
 
-It prints bounded transitive paths and risk from a local overlay. TypeScript
-uses compiler-AST call/reference/import edges; Python and Go use import
+It prints bounded transitive paths and risk from a local overlay. TypeScript and JavaScript
+use compiler-AST call/reference/import edges; Python and Go use import
 fallback. No account or hosted graph is required for that path.
 
 The other half is agent continuity: local .snipara/ workflow state, handoffs,
@@ -126,7 +126,7 @@ When someone expects call-site precision:
 
 ```text
 The local overlay uses compiler-AST calls/references/imports for TypeScript and
-import fallback for Python and Go. It cannot prove runtime reflection or every
+JavaScript, and import fallback for Python and Go. It cannot prove runtime reflection or every
 dynamic dispatch target. Please open an issue if a path is wrong or misleading.
 ```
 

@@ -66,11 +66,11 @@ importing line), the files that reach it through others, what it depends on,
 the existing test files to run, coverage and risk. The full result is written
 to `.snipara/code-impact/latest.json`; `--detail` prints it instead.
 
-Local impact reads your checkout. TypeScript analysis includes symbols and
-call/import relationships, through `tsconfig` path aliases; Python (absolute
-and relative imports) and Go have import-level analysis. JavaScript files are
-not parsed, but test files named after a target, such as
-`test/session.test.js`, are listed. `verify` turns the card into checks, with
+Local impact reads your checkout. TypeScript and JavaScript (`.js`, `.jsx`,
+`.mjs`, `.cjs`) analysis includes symbols and call/import relationships through
+the TypeScript Compiler API, with `tsconfig` path aliases; Python (absolute
+and relative imports) and Go have import-level analysis. Related test files,
+such as `test/session.test.js`, are listed. `verify` turns the card into checks, with
 a command that runs only the linked tests first. Missing files and truncated traversal
 remain explicit limitations. With Hosted configured, automatic selection can
 combine the indexed graph with local changes; use `--source local` for an
@@ -144,7 +144,8 @@ snipara-companion verdict
 ```
 
 `review` hands the diff of the current commit to a separate reviewer in a fresh, read-only session (Codex or Claude
-Code when installed, or any command through `--reviewer`) and keeps its findings in a receipt bound to that commit.
+Code when installed) and keeps its findings in a receipt bound to that commit. Custom commands through `--reviewer`
+are asked to stay read-only, but that access restriction is not enforced.
 `verdict` then says what the commit has: `verified` when checks passed and the review found no blocker, `partial`
 with the list of what is missing, or `not verified`. It does not block: the Sandbox and a second model are optional.
 Checks run by the Sandbox leave their receipt automatically; record another one with
@@ -230,9 +231,10 @@ source tokens; use `--max-tokens` and opt in with `--answer-pack` when needed.
 
 `workflow start`, `workflow phase-start` and `workflow phase-commit` print compact
 receipts and save the full payload to the returned detail path. Add `--detail` to
-print it. JSON stdout stays machine-readable. FULL phase commits enforce
-`workflow efficiency`, including cached input tokens. Unavailable usage coverage
-blocks this enforcement check and does not establish zero usage.
+print it. JSON stdout stays machine-readable. FULL phase commits stop on measured
+`workflow efficiency` excess. Total input excess, including cached tokens, records
+the checkpoint and stops the next phase start unless explicitly overridden.
+Incomplete usage coverage is reported and does not establish zero usage.
 
 `workflow start --plan-file plan.json` takes the plan's top-level id/goal by default.
 `workflow resume` can use local state without hosted configuration.

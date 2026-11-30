@@ -21,7 +21,7 @@ contains:
 - `evidence`: the export modifier, symbol kind, file/path pattern, or graph edge
   that produced the assertion.
 
-The extractor recognizes explicit TypeScript and Go exports, route and MCP
+The extractor recognizes explicit TypeScript, JavaScript ESM, and Go exports, route and MCP
 surfaces, exported type contracts, and common Repository, Adapter, Facade,
 Controller, Service, Worker, Factory, schema, route-handler, and test roles.
 `confidence` is not a probability, measured accuracy, or cross-project metric.

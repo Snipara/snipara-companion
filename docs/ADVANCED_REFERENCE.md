@@ -628,8 +628,8 @@ lists observed files, safe package metadata, and documentation gaps; review it
 before indexing it into hosted Snipara.
 
 Overlay v2 uses the TypeScript Compiler API to extract stable symbols plus
-`CALLS`, `REFERENCES`, `IMPORTS`, and `CONTAINS` edges. Python and Go retain an
-import-level fallback. Use `--depth`, `--direction`, `--edge-kinds`, and
+`CALLS`, `REFERENCES`, `IMPORTS`, and `CONTAINS` edges for TypeScript and JavaScript.
+Python and Go retain an import-level fallback. Use `--depth`, `--direction`, `--edge-kinds`, and
 `--max-nodes` to bound traversal. `source watch` refreshes the overlay with
 per-file incremental reuse. With hosted configuration, `--source auto` uses the
 hosted graph for a clean checkout and a provenance-preserving hybrid for dirty

@@ -49,7 +49,7 @@ Use --json for full overlay details.
 
 ## What Not To Say
 
-- Do not claim perfect runtime call-site analysis. TypeScript has compiler-AST
+- Do not claim perfect runtime call-site analysis. TypeScript and JavaScript have compiler-AST
   edges; Python/Go use import fallback, and dynamic dispatch remains uncertain.
 - Do not imply hosted Snipara is required for the first run.
 - Do not say code is uploaded by default. `--source local` stays local.
