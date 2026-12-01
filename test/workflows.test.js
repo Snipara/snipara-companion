@@ -1004,6 +1004,61 @@ test("managed workflow normalization creates bounded task contracts and preserve
   assert.equal(phases[0].tasks[1].attempt, 0);
 });
 
+test("untitled tasks take their title from their own query before the Task n default", () => {
+  const long =
+    "  Wire   the Holded\n connector into the built-in CRM and check that contacts, invoices and quotes sync both ways  ";
+  const fromQuery =
+    "Wire the Holded connector into the built-in CRM and check that contacts, invoice";
+  assert.equal(fromQuery.length, 80);
+
+  const document = buildGeneratedWorkflowPlanDocument(
+    {
+      steps: [
+        {
+          id: "crm",
+          title: "CRM",
+          tasks: [
+            { query: long },
+            { name: "Named task", query: "not the title" },
+            { action: "Act on it", query: "not the title" },
+            { description: "Described only" },
+            { id: "bare" },
+          ],
+        },
+      ],
+    },
+    "Ship the CRM"
+  );
+  assert.deepEqual(
+    document.steps[0].tasks.map((task) => task.title),
+    [fromQuery, "Named task", "Act on it", "Described only", "Task 5"]
+  );
+
+  const phases = normalizeWorkflowPlanInput(
+    {
+      steps: [
+        {
+          id: "crm",
+          title: "CRM",
+          query: "Phase query is never a task title",
+          tasks: [
+            { id: "a", query: long },
+            { id: "b", title: "Titled", query: "not the title" },
+            { id: "c", goal: "Short goal" },
+            { id: "d" },
+          ],
+        },
+      ],
+    },
+    "Ship the CRM"
+  );
+  assert.deepEqual(
+    phases[0].tasks.map((task) => task.title),
+    [fromQuery, "Titled", "Short goal", "Task 4"]
+  );
+  assert.equal(phases[0].tasks[0].query, long.trim());
+});
+
 test("plan validation rejects placeholder and empty hosted plans", () => {
   const empty = validatePlanResult({ plan_id: "plan_empty", steps: [] });
   assert.equal(empty.valid, false);

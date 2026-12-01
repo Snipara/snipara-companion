@@ -2,6 +2,11 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.1
+
+- When hosted search abstains, `workflow task-start` (and `phase-start`, which starts the next task) still stops with no change to the workflow state, but the error now names the task, its context query and the server's diagnostics (status, `no_supporting_source`, judge minimum and best probability), and says how to go on: remove `contextRequest` from the task or narrow its query. The message keeps its first words, so existing matches still work.
+- A task with no `title`, `name` or `action` takes its title from its own `query`, `goal` or `description` (whitespace collapsed, 80 characters at most) instead of `Task 1, 2, 3`. A string task keeps its own text as its title.
+
 ## 9.4.0
 
 - `workflow phase-commit` no longer reports a skipped feedback send as if nothing reached hosted memory. The receipt prints the hosted write of the phase summary (`Memory: stored N, not stored M`, counted by the server so a stored structured Why Capture decision counts, with each reason, such as `session_log` or `no_durable_signal`) apart from the feedback on served memories (`Memory feedback: ... send skipped (no memory was served in this phase)`), and gives a hint when nothing durable was stored. `--json` adds `stored`, `notStored` and, for a skipped send, `sendReason` (`none_served`, `local_only`, `not_configured`).

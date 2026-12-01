@@ -1334,6 +1334,29 @@ function compactWhitespace(value: string): string {
   return value.replace(/\s+/g, " ").trim();
 }
 
+const TASK_TITLE_FROM_QUERY_LIMIT = 80;
+
+/**
+ * Title for a task that has no title, name or action: its own query (or goal or
+ * description), whitespace-normalized and cut to 80 characters. Returns undefined
+ * when the task carries no query of its own, so callers keep their `Task n` default.
+ */
+function taskTitleFromQuery(task: unknown): string | undefined {
+  const record = isRecord(task) ? task : {};
+  const query =
+    stringValue(record.query) ??
+    stringValue(record.goal) ??
+    stringValue(record.description) ??
+    (typeof task === "string" ? stringValue(task) : undefined);
+  if (!query) {
+    return undefined;
+  }
+  return Array.from(compactWhitespace(query))
+    .slice(0, TASK_TITLE_FROM_QUERY_LIMIT)
+    .join("")
+    .trimEnd();
+}
+
 function truncateText(value: string, maxLength: number): string {
   const normalized = compactWhitespace(value);
   if (normalized.length <= maxLength) {
@@ -2461,6 +2484,7 @@ function planTaskToWorkflowTask(
     stringValue(record.name) ??
     stringValue(record.action) ??
     (typeof task === "string" ? task : undefined) ??
+    taskTitleFromQuery(task) ??
     `Task ${index + 1}`;
   const query =
     stringValue(record.query) ??
@@ -2911,7 +2935,7 @@ function normalizeWorkflowPhase(
   const tasks = (taskRecords?.length ? taskRecords : [step]).map((task, taskIndex) =>
     normalizeWorkflowTask(task, taskIndex, taskIds, fallbackGoal, {
       phaseId: id,
-      title: taskRecords?.length ? `Task ${taskIndex + 1}` : title,
+      title: taskRecords?.length ? (taskTitleFromQuery(task) ?? `Task ${taskIndex + 1}`) : title,
       query,
       acceptance,
       files,
