@@ -2,6 +2,11 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.0
+
+- `workflow phase-commit` no longer reports a skipped feedback send as if nothing reached hosted memory. The receipt prints the hosted write of the phase summary (`Memory: stored N, not stored M`, counted by the server so a stored structured Why Capture decision counts, with each reason, such as `session_log` or `no_durable_signal`) apart from the feedback on served memories (`Memory feedback: ... send skipped (no memory was served in this phase)`), and gives a hint when nothing durable was stored. `--json` adds `stored`, `notStored` and, for a skipped send, `sendReason` (`none_served`, `local_only`, `not_configured`).
+- `workflow start` on an open workflow says how old it is, which phase it stopped in, and both ways out: `final-commit --outcome abandoned` to close it as it stands, or `--force` to replace it. `--force` now copies the replaced state to `.snipara/workflow/archive/` first; it used to be overwritten.
+
 ## 9.3.2
 
 - A FULL `phase-commit` can record its checkpoint in a long host session. Total input counts the cached context each response re-reads, so a session with a large context passed the 2,000,000 limit after a few responses (seen: 18.9M input, 18.6M of it cached, 78 responses) and the phase could not be recorded at all. The phase is now recorded and stderr states the stop condition; the next `phase-start` (or `task-start` of a phase not yet open) is refused in that thread unless `--accept-efficiency-excess` is passed, and a fresh thread goes on. Uncached input, responses, output and elapsed time still refuse the commit. `workflow efficiency --enforce` is unchanged.

@@ -6683,7 +6683,19 @@ function parseDirtyFileFromStatusLine(line: string): string | undefined {
 }
 
 function isLocalImpactCodeFile(filePath: string): boolean {
-  return [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".py", ".pyi", ".go"].includes(path.extname(filePath));
+  return [
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".jsx",
+    ".mjs",
+    ".cjs",
+    ".py",
+    ".pyi",
+    ".go",
+  ].includes(path.extname(filePath));
 }
 
 function completedWorkflowPhasesForImpact(
@@ -10982,6 +10994,46 @@ function workerRoleFromAdaptiveClass(workerClass: string): string {
   return workerClass === "tests" ? "testing" : workerClass;
 }
 
+const WORKFLOW_ARCHIVE_RELATIVE_DIR = path.join(".snipara", "workflow", "archive");
+
+function describeWorkflowAge(iso: string | undefined, now = Date.now()): string {
+  const time = iso ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(time)) return "at an unknown time";
+  const minutes = Math.max(0, Math.round((now - time) / 60_000));
+  if (minutes < 60) return `${minutes} min ago`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 48) return `${hours} h ago`;
+  return `${Math.round(hours / 24)} days ago`;
+}
+
+/** Say how old the open workflow is and name both ways out, so a stale one is not closed by committing its phases. */
+function activeWorkflowRefusal(existing: ManagedWorkflowState, now = Date.now()): string {
+  const phase = existing.phases.find((item) => item.id === existing.currentPhaseId);
+  const position = phase ? `; phase '${phase.id}' is ${phase.status}` : "";
+  return [
+    `Workflow '${existing.workflowId}' is still active (started ${describeWorkflowAge(existing.createdAt, now)}, last change ${describeWorkflowAge(existing.updatedAt, now)}${position}).`,
+    `Close it as it stands: snipara-companion final-commit --outcome abandoned --summary "<why it stopped>" (or --outcome partial).`,
+    `Or replace it: rerun workflow start with --force; the old state is copied to ${WORKFLOW_ARCHIVE_RELATIVE_DIR}/ first.`,
+  ].join("\n");
+}
+
+/** Copy the state that --force is about to replace, byte for byte, so the open workflow is not lost. */
+function archiveReplacedWorkflowState(existing: ManagedWorkflowState): string {
+  const cwd = process.cwd();
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  const name = `${existing.workflowId.replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 120)}-${stamp}.json`;
+  const relative = path.join(WORKFLOW_ARCHIVE_RELATIVE_DIR, name);
+  const target = resolveWorkflowContinuityFile({ cwd, path: relative });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  const bytes = readWorkflowContinuityFile({
+    cwd,
+    path: WORKFLOW_STATE_RELATIVE_PATH,
+    maxBytes: 2 * 1024 * 1024,
+  });
+  fs.writeFileSync(target, bytes, { flag: "wx", mode: 0o600 });
+  return relative;
+}
+
 function startManagedWorkflowState(options: {
   goal?: string;
   planFile?: string;
@@ -10993,8 +11045,12 @@ function startManagedWorkflowState(options: {
 }): ManagedWorkflowState {
   const existing = readWorkflowState();
   if (existing && existing.status === "active" && !options.force) {
-    throw new Error(
-      `Active workflow '${existing.workflowId}' already exists. Use --force to replace ${WORKFLOW_STATE_RELATIVE_PATH}.`
+    throw new Error(activeWorkflowRefusal(existing));
+  }
+  if (existing && existing.status === "active" && options.force) {
+    const archived = archiveReplacedWorkflowState(existing);
+    console.error(
+      `Replaced active workflow '${existing.workflowId}'; its state is kept in ${archived}.`
     );
   }
 
@@ -14166,7 +14222,7 @@ async function sendPhaseMemoryOutcome(args: {
   outcome: TaskCommitOutcome;
   helped?: string[];
   misled?: string[];
-}): Promise<{ served: number; outcome: string; send: "sent" | "queued" | "skipped" }> {
+}): Promise<PhaseMemoryOutcomeReceipt> {
   const cwd = process.cwd();
   const served = readServedIds(cwd, args.state.workflowId, args.phaseId);
   const helped = validMemoryIds(args.helped);
@@ -14175,8 +14231,9 @@ async function sendPhaseMemoryOutcome(args: {
     args.outcome === "completed" ? verifiedReceiptSince(cwd, args.startedAt) : undefined;
   const result = phaseOutcomeResult(args.outcome, receipt);
   const base = { served: served.length, outcome: result };
-  if (process.env.SNIPARA_LOCAL_ONLY === "1" || !isConfigured())
-    return { ...base, send: "skipped" };
+  if (process.env.SNIPARA_LOCAL_ONLY === "1")
+    return { ...base, send: "skipped", sendReason: "local_only" };
+  if (!isConfigured()) return { ...base, send: "skipped", sendReason: "not_configured" };
   const index = args.state.phases.findIndex((phase) => phase.id === args.phaseId);
   const attempt = args.state.phases[index]?.commitHistory?.length ?? 1;
   const ids = [...new Set([...served, ...helped, ...misled])].slice(0, 50);
@@ -14198,7 +14255,86 @@ async function sendPhaseMemoryOutcome(args: {
   const client = createClient(10_000);
   const flushed = await flushPhaseOutcomes(cwd, payload, (item) => client.recordPhaseOutcome(item));
   if (payload) clearServedIds(cwd, args.state.workflowId, args.phaseId);
-  return { ...base, send: flushed.queued > 0 ? "queued" : payload ? "sent" : "skipped" };
+  if (flushed.queued > 0) return { ...base, send: "queued" };
+  return payload
+    ? { ...base, send: "sent" }
+    : { ...base, send: "skipped", sendReason: "none_served" };
+}
+
+type PhaseMemorySendSkipReason = "local_only" | "not_configured" | "none_served";
+
+interface PhaseMemoryOutcomeReceipt {
+  served: number;
+  outcome: string;
+  send: "sent" | "queued" | "skipped";
+  sendReason?: PhaseMemorySendSkipReason;
+}
+
+const PHASE_MEMORY_SEND_SKIP_TEXT: Record<PhaseMemorySendSkipReason, string> = {
+  local_only: "local-only mode",
+  not_configured: "no Snipara project configured",
+  none_served: "no memory was served in this phase",
+};
+
+/**
+ * Plain receipt lines for the two separate memory paths of a phase commit: the hosted write of the
+ * phase summary (stored / not stored) and the feedback on memories served during the phase (send).
+ * "send skipped" alone read as "nothing reached hosted memory" when only the feedback was skipped.
+ */
+/**
+ * What the hosted commit wrote, from its own counts. The phase receipt's lists leave out stored
+ * structured Why Capture decisions (they are reported apart), so counting them would say nothing
+ * durable was stored right after a decision was.
+ */
+function hostedPhaseCommitCounts(
+  result: Record<string, unknown>,
+  receipt: WorkflowPhaseCommitReceipt
+): { stored: number; notStored: number } {
+  const count = (value: unknown, list: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value)
+      ? Math.max(0, Math.trunc(value))
+      : Array.isArray(list)
+        ? list.length
+        : fallback;
+  return {
+    stored: count(result.stored_count, result.stored_candidates, receipt.stored.length),
+    notStored: count(result.skipped_count, result.skipped_candidates, receipt.skipped.length),
+  };
+}
+
+function phaseCommitMemoryLines(input: {
+  receipt: WorkflowPhaseCommitReceipt;
+  counts: { stored: number; notStored: number };
+  sources: number;
+  outcome: PhaseMemoryOutcomeReceipt;
+}): string[] {
+  const { receipt, outcome, counts } = input;
+  const reasons = new Map<string, number>();
+  for (const item of receipt.skipped) {
+    const reason = item.reason ?? "unknown";
+    reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
+  }
+  const reasonText =
+    reasons.size > 0
+      ? ` (${[...reasons].map(([reason, count]) => `${reason} ${count}`).join(", ")})`
+      : "";
+  const write =
+    receipt.hostedStatus === "processed"
+      ? `Memory: stored ${counts.stored}, not stored ${counts.notStored}${reasonText}; sources ${input.sources}`
+      : `Memory: not written to hosted memory (local fallback); sources ${input.sources}`;
+  const feedbackReason = outcome.sendReason
+    ? ` (${PHASE_MEMORY_SEND_SKIP_TEXT[outcome.sendReason]})`
+    : "";
+  const lines = [
+    write,
+    `Memory feedback: served ${outcome.served}, outcome ${outcome.outcome}, send ${outcome.send}${feedbackReason}`,
+  ];
+  if (receipt.hostedStatus === "processed" && counts.stored === 0) {
+    lines.push(
+      'Memory hint: nothing durable was stored; start a --summary line with "Decision:" or "Learning:", or pass --decision with --why.'
+    );
+  }
+  return lines;
 }
 
 export async function workflowPhaseCommitCommand(options: {
@@ -14482,7 +14618,18 @@ export async function workflowPhaseCommitCommand(options: {
     helped: options.memoryHelped,
     misled: options.memoryMisled,
   });
-  const memoryCounts = { sources: memorySources.length, ...memoryOutcome };
+  const hostedCounts = hostedPhaseCommitCounts(result, phaseCommitReceipt);
+  const memoryCounts = {
+    sources: memorySources.length,
+    ...memoryOutcome,
+    ...hostedCounts,
+  };
+  const memoryLines = phaseCommitMemoryLines({
+    receipt: phaseCommitReceipt,
+    counts: hostedCounts,
+    sources: memorySources.length,
+    outcome: memoryOutcome,
+  });
 
   printWorkflowReceipt(
     state,
@@ -14500,7 +14647,8 @@ export async function workflowPhaseCommitCommand(options: {
     },
     options,
     phase.id,
-    memoryCounts
+    memoryCounts,
+    memoryLines
   );
 }
 

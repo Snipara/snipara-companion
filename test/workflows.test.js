@@ -1392,6 +1392,55 @@ test("workflow scaffold builds a four-phase memory backend unification plan", ()
   assert.match(scaffold.plan.steps[0].acceptance, /legacy memory surfaces are inventoried/i);
 });
 
+test("workflow start names both exits for an open workflow and keeps the state --force replaces", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-workflow-stale-"));
+  fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app" }), "utf8");
+  const env = { SNIPARA_LOCAL_ONLY: "1", HOME: dir };
+  const start = (goal, id, extra = []) =>
+    runCli(["workflow", "start", "--goal", goal, "--id", id, "--skip-agent-context", ...extra], {
+      cwd: dir,
+      env,
+    });
+
+  const first = start("Old work", "old-work");
+  assert.equal(first.status, 0, first.stderr || first.stdout);
+  const statePath = path.join(dir, ".snipara", "workflow", "current.json");
+  const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+  const threeDaysAgo = new Date(Date.now() - 3 * 24 * 3600_000).toISOString();
+  state.createdAt = threeDaysAgo;
+  state.updatedAt = threeDaysAgo;
+  fs.writeFileSync(statePath, `${JSON.stringify(state, null, 2)}\n`);
+  const before = fs.readFileSync(statePath);
+
+  const refused = start("New work", "new-work");
+  assert.notEqual(refused.status, 0);
+  const message = `${refused.stderr}${refused.stdout}`;
+  assert.match(
+    message,
+    /Workflow 'old-work' is still active \(started 3 days ago, last change 3 days ago; phase '[^']+' is \w+\)/
+  );
+  assert.match(message, /final-commit --outcome abandoned --summary/);
+  assert.match(message, /--force; the old state is copied to \.snipara\/workflow\/archive\//);
+  assert.deepEqual(
+    fs.readFileSync(statePath),
+    before,
+    "a refused start leaves the open workflow untouched"
+  );
+
+  const replaced = start("New work", "new-work", ["--force"]);
+  assert.equal(replaced.status, 0, replaced.stderr || replaced.stdout);
+  assert.equal(JSON.parse(fs.readFileSync(statePath, "utf8")).workflowId, "new-work");
+  assert.match(
+    replaced.stderr,
+    /Replaced active workflow 'old-work'; its state is kept in \.snipara\/workflow\/archive\//
+  );
+  const archiveDir = path.join(dir, ".snipara", "workflow", "archive");
+  const archived = fs.readdirSync(archiveDir);
+  assert.equal(archived.length, 1);
+  assert.match(archived[0], /^old-work-.+\.json$/);
+  assert.deepEqual(fs.readFileSync(path.join(archiveDir, archived[0])), before);
+});
+
 test("workflow start auto-publishes standard collaboration presence without claims", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-workflow-standard-presence-"));
   fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "app" }), "utf8");

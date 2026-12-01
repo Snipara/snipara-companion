@@ -3153,7 +3153,10 @@ workflow
   .option("--agent <agent>", "Agent Context identity to carry into task envelopes")
   .option("--agent-context-manifest <file>", "Agent Context manifest path")
   .option("--skip-agent-context", "Disable automatic Agent Context dogfooding for this workflow")
-  .option("--force", "Replace an existing active workflow state")
+  .option(
+    "--force",
+    "Replace an existing active workflow state (the old state is copied to .snipara/workflow/archive/)"
+  )
   .option("--detail", "Print full detail; default is a compact receipt with artifact paths")
   .option("--json", "Print only JSON on stdout; diagnostics go to stderr")
   .action(async (options) => {

@@ -1757,7 +1757,13 @@ phase started (sent as `receipt_ref`), otherwise `succeeded_unverified`; `blocke
 `abandoned` sends `abandoned`. Companion never invents a refutation: pass `--memory-misled <id>` or
 `--memory-helped <id>` (repeatable) to say so explicitly. `SNIPARA_LOCAL_ONLY=1` sends nothing. A
 failed send never fails the commit; it is kept in `.snipara/workflow/outcome-pending.json` and
-retried at the next commit. The default receipt shows counts only (`Memory: sources, served, outcome, send`).
+retried at the next commit. The default receipt keeps the two memory paths apart:
+`Memory: stored N, not stored M (<reason> <count>, ...)` is the hosted write of the phase summary, and
+`Memory feedback: served N, outcome <result>, send sent|queued|skipped (<why>)` is this outcome. A
+skipped send names its cause: no memory was served in the phase, local-only mode, or no Snipara
+project configured. When nothing durable was stored, a hint says how to keep one: start a `--summary`
+line with `Decision:` or `Learning:`, or pass `--decision` with `--why`. `--json` carries the same
+counts (`sources`, `served`, `outcome`, `send`, `sendReason`, `stored`, `notStored`).
 
 `final-commit` remains handoff-only when no structured rationale is supplied.
 When `--why` or another structured Why Capture field is present, Companion sends
