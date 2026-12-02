@@ -24,6 +24,7 @@ import {
   createClient,
   type CollaborationActorPayload,
   type CollaborationActorType,
+  type CollaborationConflict,
   type CollaborationConflictSeverity,
   type CollaborationGuardDecision,
   type CollaborationGuardEvaluation,
@@ -252,6 +253,7 @@ export interface CollaborationLocalLeaseRecord {
   claimedAt?: string;
   expiresAt?: string | null;
   workSessionId?: string;
+  actorId?: string;
 }
 
 export interface CollaborationReviewOnlyAcknowledgement {
@@ -386,7 +388,8 @@ export function buildCollaborationActor(
     CollaborationCommandOptions,
     "actor" | "actorId" | "actorType" | "sessionId" | "client"
   >,
-  config: RLMConfig
+  config: RLMConfig,
+  rootDir = process.cwd()
 ): ResolvedCollaborationContext["actor"] {
   const username = safeUsername();
   const hostname = os.hostname();
@@ -397,7 +400,10 @@ export function buildCollaborationActor(
   const actorId =
     normalizeOptionalString(options.actorId) ??
     normalizeOptionalString(process.env.SNIPARA_AGENT_ID) ??
-    sessionId ??
+    normalizeOptionalString(options.sessionId) ??
+    (sessionId
+      ? `${sessionId}:wt-${createHash("sha256").update(resolveRepoRoot(rootDir)).digest("hex").slice(0, 12)}`
+      : undefined) ??
     `${client ?? "snipara-companion"}:${username}@${hostname}`;
   const actorLabel =
     normalizeOptionalString(options.actor) ??
@@ -452,6 +458,7 @@ export function deriveLocalCollaborationResourcesFromFiles(
   const normalizedFiles = normalizeFiles(files);
   const resources: CollaborationResource[] = [];
   const selectedFiles = new Set(normalizedFiles);
+  const changedRanges = readChangedLineRanges(rootDir, normalizedFiles);
 
   for (const file of normalizedFiles) {
     resources.push({ kind: "FILE", id: file, label: file, sourcePath: file });
@@ -464,11 +471,6 @@ export function deriveLocalCollaborationResourcesFromFiles(
     const packageResource = derivePackageResource(file);
     if (packageResource) {
       resources.push(packageResource);
-    }
-
-    const moduleResource = deriveModuleSymbolResource(file);
-    if (moduleResource) {
-      resources.push(moduleResource);
     }
 
     const testSurface = deriveTestSurfaceResource(file);
@@ -508,6 +510,11 @@ export function deriveLocalCollaborationResourcesFromFiles(
     if (!selectedFiles.has(normalizeRepoPath(symbol.filePath))) {
       continue;
     }
+    const ranges = changedRanges.get(normalizeRepoPath(symbol.filePath));
+    const endLine = symbol.endLine;
+    if (!endLine || !ranges?.some(([start, end]) => symbol.line <= end && endLine >= start)) {
+      continue;
+    }
     resources.push({
       kind: "SYMBOL",
       id: `${symbol.kind}:${symbol.name}@${normalizeRepoPath(symbol.filePath)}:${symbol.line}`,
@@ -524,12 +531,13 @@ export async function collaborationStartCommand(
 ): Promise<void> {
   const context = resolveCollaborationContext(options);
   const state = loadCollaborationState(context.rootDir);
+  await migrateSharedActorLeases(context, state);
   const files = resolveCommandFiles(context.rootDir, options, true);
   const resources = resolveCommandResources(context, files, options);
   const task = normalizeOptionalString(options.summary) ?? state.task;
   const heartbeatTtlSeconds = parsePositiveInteger(options.heartbeatTtlSeconds, "heartbeat ttl");
   const hosted = await maybeStartHostedSession(context, {
-    workSessionId: options.workSessionId ?? state.workSessionId,
+    workSessionId: options.workSessionId ?? ownedWorkSessionId(context, state),
     task,
     heartbeatTtlSeconds,
     files,
@@ -543,7 +551,7 @@ export async function collaborationStartCommand(
     workSessionId:
       session?.id ??
       options.workSessionId ??
-      state.workSessionId ??
+      ownedWorkSessionId(context, state) ??
       buildLocalSessionId(context, task, files),
     sessionId: context.actor.sessionId ?? state.sessionId,
     actorId: context.actor.actorId,
@@ -576,11 +584,13 @@ export async function collaborationClaimCommand(
 ): Promise<void> {
   const context = resolveCollaborationContext(options);
   const state = loadCollaborationState(context.rootDir);
+  await migrateSharedActorLeases(context, state);
   const files = resolveCommandFiles(context.rootDir, options, false);
   const resources = resolveCommandResources(context, files, options);
   ensureFilesOrResources(files, resources, "claim");
   const mode = normalizeLeaseMode(options.mode) ?? "ADVISORY";
-  const ttlSeconds = parsePositiveInteger(options.ttlSeconds, "ttl seconds");
+  const ttlSeconds =
+    parsePositiveInteger(options.ttlSeconds, "ttl seconds") ?? DEFAULT_WORKFLOW_CLAIM_TTL_SECONDS;
   const workSessionId = await ensureWorkSession(context, state, options, files);
   const hosted = await maybeCreateHostedLeases(context, {
     workSessionId,
@@ -610,6 +620,11 @@ export async function collaborationClaimCommand(
   printCollaborationResult(
     {
       action: "claim",
+      resourceBreakdown: {
+        files: resources.filter((resource) => resource.kind === "FILE").length,
+        symbols: resources.filter((resource) => resource.kind === "SYMBOL").length,
+        surfaces: resources.filter((resource) => resource.kind === "SURFACE").length,
+      },
       statePath: getCollaborationStatePath(context.rootDir),
       state,
       hosted,
@@ -629,6 +644,8 @@ export async function workflowCollaborationStart(
     client: "snipara-companion:workflow",
   });
   const state = loadCollaborationState(rootDir);
+  // Before this start saves the per-worktree actor, which would end the one-time migration.
+  await migrateSharedActorLeases(context, state);
   const sessionKey = workflowSessionKey(context, options.workflowId);
   const persistedSessionId = state.workflowSessions?.[sessionKey];
   context.actor.sessionId = `${logicalSessionId}:${sessionKey}`;
@@ -723,6 +740,7 @@ export async function workflowCollaborationRelease(
     client: "snipara-companion:workflow",
   });
   const state = loadCollaborationState(rootDir);
+  await migrateSharedActorLeases(context, state);
   const targetSessionId = options.workSessionId
     ? options.workSessionId
     : options.workflowId
@@ -773,6 +791,7 @@ export async function collaborationGuardCommand(
 ): Promise<void> {
   const context = resolveCollaborationContext(options);
   const state = loadCollaborationState(context.rootDir);
+  await migrateSharedActorLeases(context, state);
   const profile = normalizeGuardProfile(options.profile) ?? "edit";
   const action = normalizeOptionalString(options.action) ?? profile;
   const files = resolveGuardFiles(context, options, profile);
@@ -780,13 +799,42 @@ export async function collaborationGuardCommand(
   ensureFilesOrResources(files, resources, "guard");
   const hostedPayload = buildHostedGuardPayload(files, resources);
   const hosted = await maybeEvaluateHostedGuard(context, {
-    workSessionId: options.workSessionId ?? state.workSessionId,
+    workSessionId: options.workSessionId ?? ownedWorkSessionId(context, state),
     action,
     files: hostedPayload.files,
     resources: hostedPayload.resources,
     persist: options.persist !== false,
   });
-  const evaluation = hosted.status === "ok" ? hosted.data?.evaluation : undefined;
+  const localConflicts = readSiblingWorktreeConflicts(
+    context.rootDir,
+    normalizeFiles([
+      ...files,
+      ...resources.filter((resource) => resource.kind === "FILE").map((resource) => resource.id),
+    ])
+  );
+  let evaluation = hosted.status === "ok" ? hosted.data?.evaluation : undefined;
+  if (localConflicts.length > 0) {
+    // A sibling worktree editing the same files needs a look, not a hard stop: it fails the
+    // guard only under --enforce, like any REVIEW_REQUIRED, and keeps a stronger hosted decision.
+    const hostedDecision = evaluation?.decision;
+    evaluation = {
+      decision:
+        hostedDecision === "BLOCKED" || hostedDecision === "REQUIRES_ACK"
+          ? hostedDecision
+          : "REVIEW_REQUIRED",
+      severity: evaluation?.severity === "CRITICAL" ? "CRITICAL" : "WARNING",
+      evaluatedAt: evaluation?.evaluatedAt ?? new Date().toISOString(),
+      resources: evaluation?.resources ?? resources,
+      conflicts: [...(evaluation?.conflicts ?? []), ...localConflicts],
+      recommendedActions: [
+        ...new Set([
+          ...(evaluation?.recommendedActions ?? []),
+          ...localConflicts.map((conflict) => conflict.recommendedAction),
+        ]),
+      ],
+    };
+    if (hosted.data) hosted.data.evaluation = evaluation;
+  }
 
   if (evaluation) {
     state.updatedAt = evaluation.evaluatedAt;
@@ -838,7 +886,8 @@ export async function collaborationGuardCommand(
     reviewOnlyAcknowledged,
   });
   const guardFailed = shouldFailCollaborationGuard({
-    hostedStatus: hosted.status,
+    // Local sibling conflicts are evaluated even when the hosted guard is unreachable.
+    hostedStatus: localConflicts.length > 0 ? "ok" : hosted.status,
     evaluation,
     enforce: Boolean(options.enforce),
     ackReviewOnly: reviewOnlyAcknowledged,
@@ -861,6 +910,8 @@ export async function collaborationGuardCommand(
       state,
       hosted,
       actionCards,
+      localConflicts,
+      evaluation,
       enforcement: {
         enforced: Boolean(options.enforce),
         ackReviewOnly: Boolean(options.ackReviewOnly),
@@ -920,6 +971,7 @@ export async function collaborationWatchCommand(
 ): Promise<void> {
   const context = resolveCollaborationContext(options);
   let state = loadCollaborationState(context.rootDir);
+  await migrateSharedActorLeases(context, state);
   const intervalSeconds =
     parsePositiveInteger(options.intervalSeconds, "interval seconds") ??
     DEFAULT_WATCH_INTERVAL_SECONDS;
@@ -979,7 +1031,11 @@ export async function collaborationReleaseCommand(
 ): Promise<void> {
   const context = resolveCollaborationContext(options);
   const state = loadCollaborationState(context.rootDir);
-  const leaseIds = resolveReleaseLeaseIds(state, options);
+  const requestedLeaseIds = resolveReleaseLeaseIds(state, options);
+  await migrateSharedActorLeases(context, state);
+  const leaseIds = requestedLeaseIds.filter(
+    (id) => !state.leases.some((lease) => lease.id === id && lease.status === "RELEASED")
+  );
   const hosted = await releaseHostedLeases(context, leaseIds, {
     reason: options.reason,
   });
@@ -1098,7 +1154,7 @@ function resolveCollaborationContext(
     process.cwd();
   const rootDir = resolveRepoRoot(requestedDir);
   const config = loadConfig({ cwd: rootDir });
-  const actor = buildCollaborationActor(options, config);
+  const actor = buildCollaborationActor(options, config, rootDir);
   return {
     rootDir,
     config,
@@ -1115,17 +1171,23 @@ function resolveCollaborationContext(
   };
 }
 
+function ownedWorkSessionId(
+  context: ResolvedCollaborationContext,
+  state: CollaborationLocalState
+): string | undefined {
+  return !state.actorId || state.actorId === context.actor.actorId
+    ? state.workSessionId
+    : undefined;
+}
+
 async function ensureWorkSession(
   context: ResolvedCollaborationContext,
   state: CollaborationLocalState,
   options: CollaborationCommandOptions,
   files: string[]
 ): Promise<string> {
-  if (options.workSessionId || state.workSessionId) {
-    return options.workSessionId ?? state.workSessionId ?? "";
-  }
-
   const hosted = await maybeStartHostedSession(context, {
+    workSessionId: options.workSessionId ?? ownedWorkSessionId(context, state),
     task:
       normalizeOptionalString(options.summary) ??
       normalizeOptionalString(options.reason) ??
@@ -1137,7 +1199,9 @@ async function ensureWorkSession(
   const workSessionId =
     hosted.status === "ok"
       ? hosted.data?.session.id
-      : buildLocalSessionId(context, normalizeOptionalString(options.reason), files);
+      : (options.workSessionId ??
+        ownedWorkSessionId(context, state) ??
+        buildLocalSessionId(context, normalizeOptionalString(options.reason), files));
   const now = new Date().toISOString();
   Object.assign(state, {
     updatedAt: now,
@@ -1163,6 +1227,34 @@ function createHostedClient(context: ResolvedCollaborationContext) {
   return createClient(15000, { cwd: context.rootDir });
 }
 
+// Hosted older servers lowercase SYMBOL ids. Keep the requested spelling locally.
+function restoreRequestedSymbolIds(
+  data: CollaborationSessionResponse | CollaborationLeaseResponse,
+  requested: CollaborationResource[]
+): void {
+  const symbols = requested.filter((resource) => resource.kind === "SYMBOL");
+  const originalId = (id: string, label?: string | null): string => {
+    const candidates = symbols.filter((resource) => resource.id.toLowerCase() === id.toLowerCase());
+    return (
+      candidates.find((resource) => resource.label === label)?.id ??
+      (candidates.length === 1 ? candidates[0].id : id)
+    );
+  };
+  data.resources = normalizeResources(
+    data.resources.map((resource) =>
+      resource.kind === "SYMBOL"
+        ? { ...resource, id: originalId(resource.id, resource.label) }
+        : resource
+    )
+  );
+  if ("leases" in data) {
+    for (const lease of data.leases) {
+      if (lease.resourceKind === "SYMBOL")
+        lease.resourceId = originalId(lease.resourceId, lease.resourceLabel);
+    }
+  }
+}
+
 async function maybeStartHostedSession(
   context: ResolvedCollaborationContext,
   input: {
@@ -1179,22 +1271,21 @@ async function maybeStartHostedSession(
   }
 
   try {
-    return {
-      status: "ok",
-      data: await client.startCollaborationSession({
-        ...context.actor,
-        workSessionId: input.workSessionId,
-        client: context.client,
-        repository: context.repository,
-        branch: context.branch,
-        worktree: context.worktree,
-        task: input.task,
-        heartbeatTtlSeconds: input.heartbeatTtlSeconds,
-        files: input.files,
-        resources: input.resources,
-        metadata: input.resources?.length ? { resources: input.resources } : undefined,
-      }),
-    };
+    const data = await client.startCollaborationSession({
+      ...context.actor,
+      workSessionId: input.workSessionId,
+      client: context.client,
+      repository: context.repository,
+      branch: context.branch,
+      worktree: context.worktree,
+      task: input.task,
+      heartbeatTtlSeconds: input.heartbeatTtlSeconds,
+      files: input.files,
+      resources: input.resources,
+      metadata: input.resources?.length ? { resources: input.resources } : undefined,
+    });
+    restoreRequestedSymbolIds(data, input.resources ?? []);
+    return { status: "ok", data };
   } catch (error) {
     return { status: "error", error: formatError(error) };
   }
@@ -1217,18 +1308,17 @@ async function maybeCreateHostedLeases(
   }
 
   try {
-    return {
-      status: "ok",
-      data: await client.createCollaborationLeases({
-        ...context.actor,
-        workSessionId: input.workSessionId,
-        mode: input.mode,
-        reason: input.reason,
-        ttlSeconds: input.ttlSeconds,
-        files: input.files,
-        resources: input.resources,
-      }),
-    };
+    const data = await client.createCollaborationLeases({
+      ...context.actor,
+      workSessionId: input.workSessionId,
+      mode: input.mode,
+      reason: input.reason,
+      ttlSeconds: input.ttlSeconds,
+      files: input.files,
+      resources: input.resources,
+    });
+    restoreRequestedSymbolIds(data, input.resources ?? []);
+    return { status: "ok", data };
   } catch (error) {
     return { status: "error", error: formatError(error) };
   }
@@ -1284,6 +1374,63 @@ async function maybeGetHostedState(
   }
 }
 
+// Only leases recorded in this worktree without an actor predate per-worktree ownership.
+function leaseUpdateActor(context: ResolvedCollaborationContext) {
+  const state = loadCollaborationState(context.rootDir);
+  const legacyOwner = context.config.sessionId;
+  return (leaseId: string): ResolvedCollaborationContext["actor"] => {
+    const lease = state.leases.find((item) => item.id === leaseId);
+    return lease &&
+      !lease.actorId &&
+      legacyOwner &&
+      context.actor.actorId.startsWith(`${legacyOwner}:wt-`)
+      ? { ...context.actor, actorId: legacyOwner }
+      : context.actor;
+  };
+}
+
+async function migrateSharedActorLeases(
+  context: ResolvedCollaborationContext,
+  state: CollaborationLocalState
+): Promise<void> {
+  const legacyOwner = context.config.sessionId;
+  if (
+    !legacyOwner ||
+    state.actorId !== legacyOwner ||
+    !context.actor.actorId.startsWith(`${legacyOwner}:wt-`)
+  ) {
+    return;
+  }
+  const client = createHostedClient(context);
+  if (!client) return;
+  // Hosted leases recorded under the shared actor carry no actorId. Local fallback leases never
+  // reached the server and stay as they are.
+  const leases = state.leases.filter(
+    (lease) => lease.status === "ACTIVE" && !lease.actorId && !lease.id.startsWith("local:")
+  );
+  const failed: string[] = [];
+  for (const lease of leases) {
+    try {
+      await client.updateCollaborationLease(lease.id, {
+        ...context.actor,
+        actorId: legacyOwner,
+        action: "release",
+      });
+      lease.status = "RELEASED";
+    } catch (error) {
+      failed.push(lease.id);
+      console.error(`Shared actor lease release failed (${lease.id}): ${formatError(error)}`);
+    }
+  }
+  state.actorId = context.actor.actorId;
+  state.workSessionId = undefined;
+  saveCollaborationState(state, context.rootDir);
+  if (leases.length)
+    console.error(
+      `Released ${leases.length - failed.length} of ${leases.length} leases recorded under the shared actor before per-worktree identities${failed.length ? `; release the rest with: snipara-companion collab release ${failed.map((id) => `--lease-id ${id}`).join(" ")}` : ""}`
+    );
+}
+
 async function heartbeatHostedLeases(
   context: ResolvedCollaborationContext,
   leaseIds: string[]
@@ -1294,10 +1441,11 @@ async function heartbeatHostedLeases(
   }
 
   try {
+    const actorForLease = leaseUpdateActor(context);
     const data = await Promise.all(
       leaseIds.map((leaseId) =>
         client.updateCollaborationLease(leaseId, {
-          ...context.actor,
+          ...actorForLease(leaseId),
           action: "heartbeat",
         })
       )
@@ -1319,10 +1467,11 @@ async function releaseHostedLeases(
   }
 
   try {
+    const actorForLease = leaseUpdateActor(context);
     const data = await Promise.all(
       leaseIds.map((leaseId) =>
         client.updateCollaborationLease(leaseId, {
-          ...context.actor,
+          ...actorForLease(leaseId),
           action: "release",
           reason: input.reason,
         })
@@ -1356,7 +1505,7 @@ async function runCollaborationWatchTick(
   const ttlSeconds = parsePositiveInteger(options.ttlSeconds, "ttl seconds") ?? heartbeatTtlSeconds;
   const mode = normalizeLeaseMode(options.mode) ?? "WATCH";
   const sessionHosted = await maybeStartHostedSession(context, {
-    workSessionId: options.workSessionId ?? state.workSessionId,
+    workSessionId: options.workSessionId ?? ownedWorkSessionId(context, state),
     task,
     heartbeatTtlSeconds,
     files,
@@ -1367,7 +1516,7 @@ async function runCollaborationWatchTick(
   const workSessionId =
     session?.id ??
     options.workSessionId ??
-    state.workSessionId ??
+    ownedWorkSessionId(context, state) ??
     buildLocalSessionId(context, task, files);
 
   Object.assign(state, {
@@ -1532,6 +1681,145 @@ function resolveGuardFiles(
   return [];
 }
 
+function readRemoteDefaultBranch(rootDir: string): string | undefined {
+  return (
+    readGitValue(rootDir, ["symbolic-ref", "refs/remotes/origin/HEAD"]) ??
+    ["refs/remotes/origin/main", "refs/remotes/origin/master"].find((ref) =>
+      Boolean(readGitValue(rootDir, ["rev-parse", "--verify", ref]))
+    )
+  );
+}
+
+function readChangedLineRanges(
+  rootDir: string,
+  files: string[]
+): Map<string, Array<[number, number]>> {
+  const ranges = new Map<string, Array<[number, number]>>();
+  if (files.length === 0) return ranges;
+  const defaultBranch = readRemoteDefaultBranch(rootDir);
+  const base =
+    (defaultBranch && readGitValue(rootDir, ["merge-base", defaultBranch, "HEAD"])) || "HEAD";
+  // Outside a Git checkout nothing is known to be changed: no symbol leases.
+  if (readGitValue(rootDir, ["rev-parse", "--is-inside-work-tree"]) !== "true") return ranges;
+  const tracked = new Set(
+    (readGitRawValue(rootDir, ["ls-files", "-z", "--", ...files]) ?? "").split("\0")
+  );
+  for (const file of files) {
+    if (!tracked.has(file) && fs.existsSync(path.join(rootDir, file))) {
+      ranges.set(file, [[1, Number.MAX_SAFE_INTEGER]]);
+    }
+  }
+  const diff = readGitRawValue(rootDir, [
+    "-c",
+    "core.quotePath=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--unified=0",
+    base,
+    "--",
+    ...files,
+  ]);
+  let hunks: Array<[number, number]> | undefined;
+  for (const line of (diff ?? "").split("\n")) {
+    if (line.startsWith("diff --git ")) hunks = undefined;
+    if (line.startsWith("+++ b/")) {
+      const file = line.slice(6).replace(/\t$/, "");
+      hunks = [];
+      ranges.set(file, hunks);
+    }
+    const match = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/.exec(line);
+    if (match && hunks) {
+      const start = Math.max(1, Number(match[1]));
+      hunks.push([start, start + Math.max(1, Number(match[2] ?? 1)) - 1]);
+    }
+  }
+  return ranges;
+}
+
+function readSiblingWorktreeConflicts(rootDir: string, files: string[]): CollaborationConflict[] {
+  if (files.length === 0) return [];
+  const defaultBranch = readRemoteDefaultBranch(rootDir);
+  const listing = readGitRawValue(rootDir, [
+    "-c",
+    "core.quotePath=false",
+    "worktree",
+    "list",
+    "--porcelain",
+    "-z",
+  ]);
+  const conflicts: CollaborationConflict[] = [];
+  const deadline = Date.now() + 5000;
+  for (const record of (listing ?? "").split("\0\0")) {
+    if (Date.now() >= deadline) break;
+    const fields = record.split("\0");
+    const worktree = fields.find((field) => field.startsWith("worktree "))?.slice(9);
+    const head = fields.find((field) => field.startsWith("HEAD "))?.slice(5);
+    const branch = fields.find((field) => field.startsWith("branch "))?.slice(7) ?? "detached HEAD";
+    if (
+      fields.some(
+        (field) => field === "bare" || field === "prunable" || field.startsWith("prunable ")
+      )
+    )
+      continue;
+    if (!worktree || realWorktreePath(worktree) === realWorktreePath(rootDir)) continue;
+    const changed = new Set(readGitDirtyFiles(worktree, true));
+    if (defaultBranch && head && siblingBranchIsActive(rootDir, head, branch, defaultBranch)) {
+      const base = readGitValue(rootDir, ["merge-base", defaultBranch, head]);
+      if (base)
+        for (const file of normalizeFiles(
+          (
+            readGitRawValue(rootDir, ["diff", "--name-only", "-z", `${base}...${head}`]) ?? ""
+          ).split("\0")
+        ))
+          changed.add(file);
+    }
+    for (const file of files.filter((file) => changed.has(file))) {
+      conflicts.push({
+        code: "sibling_worktree_overlap",
+        decision: "REVIEW_REQUIRED",
+        severity: "WARNING",
+        resource: { kind: "FILE", id: file, sourcePath: file },
+        conflictingActor: { actorId: worktree, actorType: "AGENT", actorLabel: branch },
+        reason: `${file} overlaps worktree ${worktree} (${branch})`,
+        recommendedAction: `Coordinate with worktree ${worktree} (${branch}) before continuing.`,
+      });
+    }
+  }
+  return conflicts;
+}
+
+function realWorktreePath(worktree: string): string {
+  try {
+    return fs.realpathSync(worktree);
+  } catch {
+    return path.resolve(worktree);
+  }
+}
+
+const SIBLING_BRANCH_ACTIVE_MS = 3 * 24 * 60 * 60 * 1000;
+
+/**
+ * A sibling's committed changes count only while its branch is live: not already in the
+ * default branch, upstream not deleted (a squash-merged PR), and a commit in the last 3 days.
+ * Its uncommitted files always count.
+ */
+function siblingBranchIsActive(
+  rootDir: string,
+  head: string,
+  branch: string,
+  defaultBranch: string
+): boolean {
+  if (readGitValue(rootDir, ["merge-base", head, defaultBranch]) === head) return false;
+  if (branch.startsWith("refs/heads/")) {
+    const upstream = readGitValue(rootDir, ["for-each-ref", "--format=%(upstream)", branch]);
+    if (upstream && !readGitValue(rootDir, ["rev-parse", "--verify", "--quiet", upstream]))
+      return false;
+  }
+  const committedAt = Number(readGitValue(rootDir, ["log", "-1", "--format=%ct", head]));
+  return Number.isFinite(committedAt) && Date.now() - committedAt * 1000 < SIBLING_BRANCH_ACTIVE_MS;
+}
+
 function readGitPrePushFiles(rootDir: string): string[] {
   const upstream = readGitValue(rootDir, [
     "rev-parse",
@@ -1672,13 +1960,12 @@ function deriveContextResources(context: ResolvedCollaborationContext): Collabor
   return resources;
 }
 
-function readGitDirtyFiles(rootDir: string): string[] {
-  const status = readGitRawValue(rootDir, [
-    "status",
-    "--porcelain=v1",
-    "-z",
-    ...LOCAL_STATE_STATUS_PATHSPEC,
-  ]);
+function readGitDirtyFiles(rootDir: string, sibling = false): string[] {
+  const status = readGitRawValue(
+    rootDir,
+    ["status", "--porcelain=v1", "-z", ...LOCAL_STATE_STATUS_PATHSPEC],
+    sibling
+  );
   if (!status) {
     return [];
   }
@@ -1772,19 +2059,6 @@ function derivePackageResource(filePath: string): CollaborationResource | null {
     : null;
 }
 
-function deriveModuleSymbolResource(filePath: string): CollaborationResource | null {
-  if (!isSupportedCodePath(filePath)) {
-    return null;
-  }
-  const withoutExtension = filePath.replace(/\.(ts|tsx|mts|cts|py|pyi|go)$/i, "");
-  return {
-    kind: "SYMBOL",
-    id: `module:${withoutExtension}`,
-    label: `Module ${withoutExtension}`,
-    sourcePath: filePath,
-  };
-}
-
 function deriveTestSurfaceResource(filePath: string): CollaborationResource | null {
   if (!isSupportedCodePath(filePath)) {
     return null;
@@ -1827,7 +2101,7 @@ function classifyCriticalSurfaces(filePath: string): CliCriticalSurface[] {
 function readLocalOverlaySymbols(
   rootDir: string,
   maxFiles: number
-): Array<Pick<LocalCodeOverlaySymbol, "filePath" | "kind" | "line" | "name">> {
+): Array<Pick<LocalCodeOverlaySymbol, "filePath" | "kind" | "line" | "endLine" | "name">> {
   try {
     const overlay: LocalCodeOverlayManifest = buildLocalCodeOverlay({
       cwd: rootDir,
@@ -1858,11 +2132,16 @@ function readGitValue(rootDir: string, args: string[]): string | undefined {
   return output?.trim() || undefined;
 }
 
-function readGitRawValue(rootDir: string, args: string[]): string | undefined {
+function readGitRawValue(rootDir: string, args: string[], sibling = false): string | undefined {
   try {
+    const env = hookGitEnvironment(rootDir);
+    if (sibling) {
+      for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"])
+        delete env[key];
+    }
     const execOptions: ExecFileSyncOptionsWithStringEncoding = {
       cwd: rootDir,
-      env: hookGitEnvironment(rootDir),
+      env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 1000,
@@ -2041,6 +2320,7 @@ function mergeLocalLeaseState(
         (resource) => resource.kind === lease.resourceKind && resource.id === lease.resourceId
       ),
       reason: lease.reason ?? undefined,
+      actorId: lease.claimedByActorId,
       claimedAt: lease.claimedAt,
       expiresAt: lease.expiresAt,
       workSessionId: lease.workSessionId ?? state.workSessionId,
@@ -2184,6 +2464,12 @@ function printCollaborationResult(
   }
 
   console.log(getCollaborationHeading(action));
+  if (payload.resourceBreakdown) {
+    const counts = payload.resourceBreakdown as Record<string, number>;
+    console.log(
+      `Claim resources: ${counts.files} files, ${counts.symbols} symbols, ${counts.surfaces} surfaces`
+    );
+  }
   console.log(`State: ${payload.statePath}`);
   console.log(`Work session: ${state.workSessionId ?? "none"}`);
   console.log(`Actor: ${state.actorLabel ?? state.actorId ?? "unknown"}`);
@@ -2591,6 +2877,7 @@ function shouldFailGuard(
 }
 
 const REVIEW_ONLY_ACK_CONFLICT_CODES = new Set([
+  "sibling_worktree_overlap",
   "decision_consistency_review",
   "stale_session_overlap",
   "stale_lease_overlap",
@@ -2735,6 +3022,7 @@ function normalizeLocalLeases(value: unknown): CollaborationLocalLeaseRecord[] {
         status,
         resources: normalizeResources(parsed.resources),
         expiresAt: parsed.expiresAt ?? null,
+        actorId: normalizeOptionalString(parsed.actorId),
       };
       const reason = normalizeOptionalString(parsed.reason);
       const claimedAt = normalizeOptionalString(parsed.claimedAt);

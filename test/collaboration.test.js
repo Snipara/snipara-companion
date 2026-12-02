@@ -7,6 +7,7 @@ const { spawnSync } = require("node:child_process");
 
 const {
   COLLABORATION_STATE_RELATIVE_PATH,
+  buildCollaborationActor,
   buildCollaborationGuardActionCards,
   buildHostedGuardPayload,
   buildCollaborationHooksInstallPlan,
@@ -124,7 +125,7 @@ function writeHostedCollaborationPreload(dir) {
       "        reason: body.reason || null,",
       "        claimedAt: '2026-06-09T12:01:00.000Z',",
       "        heartbeatAt: '2026-06-09T12:01:00.000Z',",
-      "        expiresAt: null,",
+      "        expiresAt: body.ttlSeconds ? new Date(Date.now() + body.ttlSeconds * 1000).toISOString() : null,",
       "      })),",
       "    }, 201);",
       "  }",
@@ -354,10 +355,17 @@ test("collaboration local state keeps active leases and only the newest 200 rele
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-collaboration-prune-"));
   const state = createEmptyCollaborationState();
   const at = (minute) => new Date(Date.UTC(2026, 10, 25, 0, minute)).toISOString();
-  const lease = (id, status, minute) => ({ id, mode: "EXCLUSIVE", status, claimedAt: at(minute),
-    expiresAt: "2099-01-01T00:00:00.000Z", resources: [{ kind: "SURFACE", id: "checkout-git-write" }] });
+  const lease = (id, status, minute) => ({
+    id,
+    mode: "EXCLUSIVE",
+    status,
+    claimedAt: at(minute),
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    resources: [{ kind: "SURFACE", id: "checkout-git-write" }],
+  });
   state.leases = [lease("active_oldest", "ACTIVE", 0)];
-  for (let minute = 1; minute <= 300; minute++) state.leases.push(lease(`old_${minute}`, minute % 2 ? "RELEASED" : "EXPIRED", minute));
+  for (let minute = 1; minute <= 300; minute++)
+    state.leases.push(lease(`old_${minute}`, minute % 2 ? "RELEASED" : "EXPIRED", minute));
   saveCollaborationState(state, dir);
 
   const ids = loadCollaborationState(dir).leases.map((item) => item.id);
@@ -366,7 +374,7 @@ test("collaboration local state keeps active leases and only the newest 200 rele
   assert.ok(!ids.includes("old_100"));
 });
 
-test("collaboration helpers derive route, package, schema, surface, and symbol resources", () => {
+test("collaboration helpers derive file surfaces and omit symbols when ranges are unknown", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-collaboration-resources-"));
   fs.mkdirSync(path.join(dir, "apps/web/src/app/api/projects/[projectId]/guard"), {
     recursive: true,
@@ -384,7 +392,7 @@ test("collaboration helpers derive route, package, schema, surface, and symbol r
   assert.ok(keys.includes(`FILE:${routePath}`));
   assert.ok(keys.includes("ROUTE:/api/projects/:projectId/guard"));
   assert.ok(keys.includes("PACKAGE:snipara-web"));
-  assert.ok(keys.includes("SYMBOL:module:apps/web/src/app/api/projects/[projectId]/guard/route"));
+  assert.equal(resources.filter((resource) => resource.kind === "SYMBOL").length, 0);
   assert.ok(keys.includes("SURFACE:tests:apps/web/src/app/api/projects/[projectId]/guard/route"));
 });
 
@@ -615,21 +623,50 @@ test("collaboration release --claimed-for releases only the leases claimed with 
   const preloadPath = writeHostedCollaborationPreload(dir);
   const logPath = path.join(dir, "collab-log.jsonl");
   const state = createEmptyCollaborationState();
-  const lease = (id, reason) => ({ id, mode: "EXCLUSIVE", status: "ACTIVE", reason, claimedAt: new Date().toISOString(),
-    expiresAt: "2099-01-01T00:00:00.000Z", resources: [{ kind: "SURFACE", id: "checkout-git-write" }] });
-  state.leases = [lease("commit_1", "pre-commit git write"), lease("commit_2", "pre-commit git write"), lease("workflow_1", "Workflow start: plan")];
+  const lease = (id, reason) => ({
+    id,
+    mode: "EXCLUSIVE",
+    status: "ACTIVE",
+    reason,
+    claimedAt: new Date().toISOString(),
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    resources: [{ kind: "SURFACE", id: "checkout-git-write" }],
+  });
+  state.leases = [
+    lease("commit_1", "pre-commit git write"),
+    lease("commit_2", "pre-commit git write"),
+    lease("workflow_1", "Workflow start: plan"),
+  ];
   saveCollaborationState(state, dir);
-  const options = { cwd: dir, env: hostedEnv({ SNIPARA_TEST_COLLAB_LOG: logPath }), nodeArgs: ["-r", preloadPath] };
+  const options = {
+    cwd: dir,
+    env: hostedEnv({ SNIPARA_TEST_COLLAB_LOG: logPath }),
+    nodeArgs: ["-r", preloadPath],
+  };
 
-  const released = runCli(["collaboration", "release", "--claimed-for", "pre-commit git write", "--json"], options);
+  const released = runCli(
+    ["collaboration", "release", "--claimed-for", "pre-commit git write", "--json"],
+    options
+  );
   assert.equal(released.status, 0, released.stderr || released.stdout);
-  const patched = fs.readFileSync(logPath, "utf8").trim().split("\n").map(JSON.parse)
-    .filter((entry) => entry.method === "PATCH").map((entry) => entry.path.split("/").pop()).sort();
+  const patched = fs
+    .readFileSync(logPath, "utf8")
+    .trim()
+    .split("\n")
+    .map(JSON.parse)
+    .filter((entry) => entry.method === "PATCH")
+    .map((entry) => entry.path.split("/").pop())
+    .sort();
   assert.deepEqual(patched, ["commit_1", "commit_2"]);
-  const statuses = Object.fromEntries(loadCollaborationState(dir).leases.map((item) => [item.id, item.status]));
+  const statuses = Object.fromEntries(
+    loadCollaborationState(dir).leases.map((item) => [item.id, item.status])
+  );
   assert.deepEqual(statuses, { commit_1: "RELEASED", commit_2: "RELEASED", workflow_1: "ACTIVE" });
 
-  const none = runCli(["collaboration", "release", "--claimed-for", "pre-push git write", "--json"], options);
+  const none = runCli(
+    ["collaboration", "release", "--claimed-for", "pre-push git write", "--json"],
+    options
+  );
   assert.equal(none.status, 0, none.stderr || none.stdout);
 });
 
@@ -1061,7 +1098,10 @@ test("collaboration hooks install plan writes blocking managed hooks", () => {
   const postCommitHook = fs.readFileSync(path.join(dir, ".git", "hooks", "post-commit"), "utf8");
   const release = (profile) => `collaboration release --claimed-for "${profile} git write"`;
   assert.ok(postCommitHook.includes(release("pre-commit")));
-  assert.match(preCommitHook, /trap '.*-eq 0 \] \|\| snipara_companion_hook collaboration release --claimed-for "pre-commit git write"/);
+  assert.match(
+    preCommitHook,
+    /trap '.*-eq 0 \] \|\| snipara_companion_hook collaboration release --claimed-for "pre-commit git write"/
+  );
   assert.ok(prePushHook.includes(release("pre-push")));
 });
 
@@ -1232,4 +1272,669 @@ test("enforced pre-commit guard sends staged files only and explains rejection o
     .map(JSON.parse)
     .find((item) => item.path.endsWith("/collaboration/guard"));
   assert.deepEqual(request.body.files, ["staged doc.md"]);
+});
+
+// All Git writes in these regressions are confined to disposable fixture repositories.
+function identityGit(dir, ...args) {
+  const env = { ...process.env };
+  for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"])
+    delete env[key];
+  const result = spawnSync("git", args, {
+    cwd: dir,
+    encoding: "utf8",
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: "Fixture",
+      GIT_AUTHOR_EMAIL: "fixture@example.invalid",
+      GIT_COMMITTER_NAME: "Fixture",
+      GIT_COMMITTER_EMAIL: "fixture@example.invalid",
+    },
+  });
+  assert.equal(result.status, 0, result.stderr);
+  return result.stdout.trim();
+}
+
+function identityRepository(t) {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "companion-identity-"));
+  const dir = path.join(parent, "main");
+  fs.mkdirSync(dir);
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  identityGit(dir, "init", "-q", "-b", "main");
+  fs.writeFileSync(path.join(dir, "package.json"), "{}");
+  fs.writeFileSync(
+    path.join(dir, "example.ts"),
+    "export function AccountTab() {\n  return 1;\n}\n\nexport function OtherTab() {\n  return 2;\n}\n"
+  );
+  identityGit(dir, "add", ".");
+  identityGit(dir, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture base");
+  identityGit(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
+  identityGit(dir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  const sibling = path.join(parent, "sibling worktree");
+  identityGit(dir, "worktree", "add", "-qb", "topic/sibling", sibling);
+  return { dir, sibling };
+}
+
+test("config actor identity is stable per worktree and explicit actors stay unchanged", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const previous = process.env.SNIPARA_AGENT_ID;
+  delete process.env.SNIPARA_AGENT_ID;
+  try {
+    const config = { sessionId: "shared-session" };
+    const main = buildCollaborationActor({}, config, dir).actorId;
+    const other = buildCollaborationActor({}, config, sibling).actorId;
+    assert.match(main, /^shared-session:wt-[a-f0-9]{12}$/);
+    assert.notEqual(main, other);
+    fs.mkdirSync(path.join(dir, "nested"));
+    assert.equal(buildCollaborationActor({}, config, path.join(dir, "nested")).actorId, main);
+    assert.equal(
+      buildCollaborationActor({ actorId: "explicit" }, config, sibling).actorId,
+      "explicit"
+    );
+    process.env.SNIPARA_AGENT_ID = "environment-actor";
+    assert.equal(buildCollaborationActor({}, config, sibling).actorId, "environment-actor");
+  } finally {
+    if (previous === undefined) delete process.env.SNIPARA_AGENT_ID;
+    else process.env.SNIPARA_AGENT_ID = previous;
+  }
+});
+
+test("claims refresh actor and branch on an existing session, defaulting to the worktree branch", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  const state = createEmptyCollaborationState();
+  Object.assign(state, {
+    workSessionId: "existing-work",
+    actorLabel: "old workflow",
+    branch: "old-branch",
+  });
+  saveCollaborationState(state, sibling);
+  const options = {
+    cwd: sibling,
+    env: hostedEnv({
+      SNIPARA_AGENT_ID: "",
+      SNIPARA_TEST_COLLAB_LOG: path.join(sibling, "collaboration-fetch.log"),
+    }),
+    nodeArgs: ["-r", preloadPath],
+  };
+  const claim = (extra) => {
+    const result = runCli(
+      ["collab", "claim", "--files", "example.ts", "--actor", "D58 screens", ...extra, "--json"],
+      options
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    return JSON.parse(result.stdout);
+  };
+  const explicit = claim(["--branch", "topic/explicit"]);
+  assert.equal(explicit.state.actorLabel, "D58 screens");
+  assert.equal(explicit.state.branch, "topic/explicit");
+  assert.equal(claim([]).state.branch, "topic/sibling");
+  const log = fs
+    .readFileSync(path.join(sibling, "collaboration-fetch.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map(JSON.parse);
+  const sessions = log.filter((entry) => entry.path.endsWith("/collaboration/sessions"));
+  assert.equal(sessions.at(-1).body.branch, "topic/sibling");
+  assert.equal(sessions.at(-1).body.actorLabel, "D58 screens");
+  assert.equal(sessions.at(-1).body.workSessionId, "existing-work");
+});
+
+test("manual claims send a four hour default TTL and allow an explicit TTL", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "companion-claim-ttl-"));
+  try {
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    const preloadPath = writeHostedCollaborationPreload(dir);
+    for (const extra of [[], ["--ttl-seconds", "120"]]) {
+      const result = runCli(["collab", "claim", "--files", "example.ts", ...extra], {
+        cwd: dir,
+        env: hostedEnv({
+          SNIPARA_AGENT_ID: "",
+          SNIPARA_TEST_COLLAB_LOG: path.join(dir, "collaboration-fetch.log"),
+        }),
+        nodeArgs: ["-r", preloadPath],
+      });
+      assert.equal(result.status, 0, result.stderr || result.stdout);
+      assert.match(result.stdout, /Claim resources: 1 files, \d+ symbols, \d+ surfaces/);
+      const remaining = Date.parse(loadCollaborationState(dir).leases[0].expiresAt) - Date.now();
+      const expected = extra.length ? 120000 : 14400000;
+      assert.ok(remaining > expected - 30000 && remaining <= expected);
+    }
+    const log = fs
+      .readFileSync(path.join(dir, "collaboration-fetch.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map(JSON.parse);
+    assert.deepEqual(
+      log
+        .filter((entry) => entry.path.endsWith("/collaboration/leases"))
+        .map((entry) => entry.body.ttlSeconds),
+      [14400, 120]
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("symbol claims retain original case and include only changed function ranges", (t) => {
+  const { dir } = identityRepository(t);
+  fs.writeFileSync(
+    path.join(dir, "example.ts"),
+    "export function AccountTab() {\n  return 3;\n}\n\nexport function OtherTab() {\n  return 2;\n}\n"
+  );
+  const symbols = deriveLocalCollaborationResourcesFromFiles(["example.ts"], dir).filter(
+    (resource) => resource.kind === "SYMBOL"
+  );
+  assert.deepEqual(
+    symbols.map((resource) => resource.id),
+    ["function:AccountTab@example.ts:1"]
+  );
+  identityGit(dir, "add", "example.ts");
+  identityGit(dir, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "change function");
+  assert.deepEqual(
+    deriveLocalCollaborationResourcesFromFiles(["example.ts"], dir).filter(
+      (resource) => resource.kind === "SYMBOL"
+    ),
+    symbols
+  );
+  fs.writeFileSync(path.join(dir, "unknown.go"), "package example\nfunc Unknown() {}\n");
+  identityGit(dir, "add", "unknown.go");
+  assert.equal(
+    deriveLocalCollaborationResourcesFromFiles(["unknown.go"], dir).filter(
+      (resource) => resource.kind === "SYMBOL"
+    ).length,
+    0
+  );
+});
+
+test("hosted lowercase symbol responses do not duplicate original local resources", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "companion-symbol-case-"));
+  try {
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    const preloadPath = writeHostedCollaborationPreload(dir);
+    let source = fs.readFileSync(preloadPath, "utf8");
+    source = source.replaceAll(
+      "...(body.resources || []),",
+      "...(body.resources || []).map((r) => r.kind === 'SYMBOL' ? { ...r, id: r.id.toLowerCase() } : r),"
+    );
+    fs.writeFileSync(preloadPath, source);
+    const result = runCli(
+      ["collab", "claim", "--resource", "SYMBOL:function:AccountTab@example.ts:1", "--json"],
+      {
+        cwd: dir,
+        env: hostedEnv({
+          SNIPARA_AGENT_ID: "",
+          SNIPARA_TEST_COLLAB_LOG: path.join(dir, "collaboration-fetch.log"),
+        }),
+        nodeArgs: ["-r", preloadPath],
+      }
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const payload = JSON.parse(result.stdout);
+    assert.deepEqual(
+      payload.state.resources.filter((r) => r.kind === "SYMBOL").map((r) => r.id),
+      ["function:AccountTab@example.ts:1"]
+    );
+    assert.equal(
+      payload.state.leases.find((lease) => lease.resources.some((r) => r.kind === "SYMBOL"))
+        .resources[0].id,
+      "function:AccountTab@example.ts:1"
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("main checkout releases historical bare-session leases with their original owner", (t) => {
+  const { dir } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  const state = createEmptyCollaborationState();
+  state.actorId = "session_1";
+  state.workSessionId = "legacy-work";
+  state.leases = [{ id: "legacy-lease", status: "ACTIVE", mode: "ADVISORY", resources: [] }];
+  saveCollaborationState(state, dir);
+  const options = {
+    cwd: dir,
+    env: hostedEnv({
+      SNIPARA_AGENT_ID: "",
+      SNIPARA_TEST_COLLAB_LOG: path.join(dir, "collaboration-fetch.log"),
+    }),
+    nodeArgs: ["-r", preloadPath],
+  };
+  const claimed = runCli(["collab", "claim", "--files", "example.ts", "--json"], options);
+  assert.equal(claimed.status, 0, claimed.stderr || claimed.stdout);
+  const actorId = JSON.parse(claimed.stdout).state.actorId;
+  assert.match(actorId, /^session_1:wt-/);
+  const status = runCli(["collab", "status", "--json", "--detail"], options);
+  assert.equal(status.status, 0, status.stderr || status.stdout);
+  assert.equal(JSON.parse(status.stdout).state.actorId, actorId);
+  const released = runCli(["collab", "release", "--all", "--json"], options);
+  assert.equal(released.status, 0, released.stderr || released.stdout);
+  const updatedLog = fs
+    .readFileSync(path.join(dir, "collaboration-fetch.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map(JSON.parse);
+  assert.equal(
+    updatedLog.find((entry) => entry.path.endsWith("/legacy-lease")).body.actorId,
+    "session_1"
+  );
+  assert.equal(updatedLog.find((entry) => entry.path.endsWith("/lease_1")).body.actorId, actorId);
+  assert.equal(
+    updatedLog.find((entry) => entry.path.endsWith("/collaboration/sessions")).body.workSessionId,
+    undefined
+  );
+});
+
+test("guard flags unclaimed sibling branch and dirty file overlaps for review even when hosted is CLEAR", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedGoGuardPreload(dir);
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const Changed = 1;\n");
+  identityGit(sibling, "add", "example.ts");
+  identityGit(sibling, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "sibling change");
+  fs.writeFileSync(path.join(sibling, "dirty.ts"), "export const Dirty = 1;\n");
+  const options = { cwd: dir, env: hostedEnv(), nodeArgs: ["-r", preloadPath] };
+  for (const file of ["example.ts", "dirty.ts"]) {
+    const advisory = runCli(["collab", "guard", "--files", file, "--json"], options);
+    assert.equal(advisory.status, 0, advisory.stderr || advisory.stdout);
+    const payload = JSON.parse(advisory.stdout);
+    assert.equal(payload.hosted.data.evaluation.decision, "REVIEW_REQUIRED");
+    assert.equal(payload.localConflicts[0].resource.id, file);
+    assert.equal(payload.localConflicts[0].severity, "WARNING");
+    assert.ok(payload.localConflicts[0].reason.includes(sibling));
+    assert.match(payload.localConflicts[0].reason, /topic\/sibling/);
+
+    const enforced = runCli(["collab", "guard", "--files", file, "--enforce", "--json"], options);
+    assert.equal(enforced.status, 2, enforced.stderr || enforced.stdout);
+    const acknowledged = runCli(
+      ["collab", "guard", "--files", file, "--enforce", "--ack-review-only", "--json"],
+      options
+    );
+    assert.equal(acknowledged.status, 0, acknowledged.stderr || acknowledged.stdout);
+  }
+  const clear = runCli(
+    ["collab", "guard", "--files", "unrelated.ts", "--enforce", "--json"],
+    options
+  );
+  assert.equal(clear.status, 0, clear.stderr || clear.stdout);
+  const offlineOptions = { cwd: dir, env: { SNIPARA_API_KEY: "", SNIPARA_AGENT_ID: "" } };
+  const offline = runCli(["collab", "guard", "--files", "example.ts", "--json"], offlineOptions);
+  assert.equal(offline.status, 0, offline.stderr || offline.stdout);
+  assert.equal(JSON.parse(offline.stdout).evaluation.decision, "REVIEW_REQUIRED");
+  const offlineEnforced = runCli(
+    ["collab", "guard", "--files", "example.ts", "--enforce", "--json"],
+    offlineOptions
+  );
+  assert.equal(offlineEnforced.status, 2, offlineEnforced.stderr || offlineEnforced.stdout);
+});
+
+test("guard ignores the committed changes of a sibling branch already in the default branch", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedGoGuardPreload(dir);
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const Changed = 1;\n");
+  identityGit(sibling, "add", "example.ts");
+  identityGit(sibling, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "sibling change");
+  identityGit(
+    dir,
+    "update-ref",
+    "refs/remotes/origin/main",
+    identityGit(sibling, "rev-parse", "HEAD")
+  );
+  fs.writeFileSync(path.join(sibling, "dirty.ts"), "export const Dirty = 1;\n");
+  const options = { cwd: dir, env: hostedEnv(), nodeArgs: ["-r", preloadPath] };
+  const merged = runCli(
+    ["collab", "guard", "--files", "example.ts", "--enforce", "--json"],
+    options
+  );
+  assert.equal(merged.status, 0, merged.stderr || merged.stdout);
+  assert.deepEqual(JSON.parse(merged.stdout).localConflicts, []);
+  const dirty = runCli(["collab", "guard", "--files", "dirty.ts", "--json"], options);
+  assert.equal(JSON.parse(dirty.stdout).localConflicts[0].resource.id, "dirty.ts");
+});
+
+function readCollaborationLog(logPath) {
+  return fs.readFileSync(logPath, "utf8").trim().split("\n").map(JSON.parse);
+}
+
+for (const command of ["start", "claim", "guard", "release", "watch"]) {
+  test(`${command} migrates only local actor-less legacy leases once before hosted work`, (t) => {
+    const { dir, sibling } = identityRepository(t);
+    const preloadPath = writeHostedCollaborationPreload(dir);
+    fs.writeFileSync(
+      preloadPath,
+      fs.readFileSync(preloadPath, "utf8").replace("decision: 'BLOCKED'", "decision: 'CLEAR'")
+    );
+    const logPath = path.join(dir, "migration.log");
+    const state = createEmptyCollaborationState();
+    Object.assign(state, {
+      actorId: "session_1",
+      workSessionId: "legacy-work",
+      leases: [
+        { id: "legacy", status: "ACTIVE", mode: "ADVISORY", resources: [], expiresAt: null },
+        { id: "owned", status: "ACTIVE", mode: "ADVISORY", resources: [], actorId: "other" },
+        { id: "old", status: "RELEASED", mode: "ADVISORY", resources: [] },
+      ],
+    });
+    saveCollaborationState(state, sibling);
+    const original = fs.readFileSync(getCollaborationStatePath(sibling), "utf8");
+    assert.equal(loadCollaborationState(sibling).leases[0].status, "ACTIVE");
+    assert.equal(fs.readFileSync(getCollaborationStatePath(sibling), "utf8"), original);
+    const options = {
+      cwd: sibling,
+      env: hostedEnv({ SNIPARA_AGENT_ID: "", SNIPARA_TEST_COLLAB_LOG: logPath }),
+      nodeArgs: ["-r", preloadPath],
+    };
+    const args = ["collab", command, "--json"];
+    if (command === "release") args.push("--lease-id", "legacy");
+    else args.push("--files", "example.ts");
+    if (command === "watch") args.push("--once", "--no-auto-claim");
+    const first = runCli(args, options);
+    assert.equal(first.status, 0, first.stderr || first.stdout);
+    assert.match(
+      first.stderr,
+      /Released 1 of 1 leases recorded under the shared actor before per-worktree identities/
+    );
+    assert.equal(JSON.parse(first.stdout).state.actorId.startsWith("session_1:wt-"), true);
+    assert.equal(
+      loadCollaborationState(sibling).leases.find((l) => l.id === "legacy").status,
+      "RELEASED"
+    );
+    const requests = readCollaborationLog(logPath);
+    assert.equal(requests[0].path.endsWith("/legacy"), true);
+    assert.equal(requests[0].body.actorId, "session_1");
+    assert.equal(requests[0].body.action, "release");
+    assert.equal(requests.filter((r) => r.method === "PATCH").length, 1);
+    const second = runCli(args, options);
+    assert.equal(second.status, 0, second.stderr || second.stdout);
+    assert.doesNotMatch(second.stderr, /leases recorded under the shared actor/);
+    assert.equal(readCollaborationLog(logPath).filter((r) => r.path.endsWith("/legacy")).length, 1);
+  });
+}
+
+test("legacy migration keeps a lease whose release failed and names the command to release it", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  fs.appendFileSync(
+    preloadPath,
+    `
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (init?.method === 'PATCH') throw new Error('fixture release failure');
+  return originalFetch(url, init);
+};
+`
+  );
+  const state = createEmptyCollaborationState();
+  state.actorId = "session_1";
+  state.leases = [
+    { id: "legacy", status: "ACTIVE", mode: "ADVISORY", resources: [] },
+    { id: "local:offline:file:example.ts", status: "ACTIVE", mode: "ADVISORY", resources: [] },
+  ];
+  saveCollaborationState(state, sibling);
+  const options = {
+    cwd: sibling,
+    env: hostedEnv({ SNIPARA_AGENT_ID: "" }),
+    nodeArgs: ["-r", preloadPath],
+  };
+  const args = ["collab", "start", "--files", "example.ts", "--json"];
+  const result = runCli(args, options);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stderr, /Shared actor lease release failed \(legacy\)/);
+  assert.match(result.stderr, /Released 0 of 1 leases .*collab release --lease-id legacy/);
+  const leases = JSON.parse(result.stdout).state.leases;
+  assert.equal(leases.find((l) => l.id === "legacy").status, "ACTIVE");
+  assert.equal(leases.find((l) => l.id === "local:offline:file:example.ts").status, "ACTIVE");
+  // The migration runs once; the lease is left for an explicit release.
+  assert.doesNotMatch(runCli(args, options).stderr, /Shared actor lease release failed/);
+});
+
+test("a linked worktree heartbeats and releases its actor-less leases under their legacy owner", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  const logPath = path.join(dir, "legacy-owner.log");
+  const state = createEmptyCollaborationState();
+  state.actorId = buildCollaborationActor({}, { sessionId: "session_1" }, sibling).actorId;
+  state.leases = [
+    {
+      id: "legacy",
+      status: "ACTIVE",
+      mode: "ADVISORY",
+      resources: [{ kind: "FILE", id: "example.ts" }],
+    },
+  ];
+  saveCollaborationState(state, sibling);
+  const options = {
+    cwd: sibling,
+    env: hostedEnv({ SNIPARA_AGENT_ID: "", SNIPARA_TEST_COLLAB_LOG: logPath }),
+    nodeArgs: ["-r", preloadPath],
+  };
+  for (const args of [
+    ["watch", "--once", "--files", "example.ts"],
+    ["release", "--lease-id", "legacy"],
+  ]) {
+    const result = runCli(["collab", ...args, "--json"], options);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+  }
+  const patches = readCollaborationLog(logPath).filter((r) => r.path.endsWith("/legacy"));
+  assert.deepEqual(
+    patches.map((r) => [r.body.action, r.body.actorId]),
+    [
+      ["heartbeat", "session_1"],
+      ["release", "session_1"],
+    ]
+  );
+});
+
+test("guard checks dirty siblings even without a remote default branch", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  identityGit(dir, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD");
+  identityGit(dir, "update-ref", "-d", "refs/remotes/origin/main");
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const Dirty = 1;\n");
+  const result = runCli(["collab", "guard", "--files", "example.ts", "--json"], {
+    cwd: dir,
+    env: hostedEnv(),
+    nodeArgs: ["-r", writeHostedGoGuardPreload(dir)],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(JSON.parse(result.stdout).localConflicts[0].resource.id, "example.ts");
+});
+
+test("untracked source files claim all their symbols", (t) => {
+  const { dir } = identityRepository(t);
+  fs.writeFileSync(
+    path.join(dir, "new.ts"),
+    "export function First() { return 1; }\nexport function Second() { return 2; }\n"
+  );
+  const symbols = deriveLocalCollaborationResourcesFromFiles(["new.ts"], dir).filter(
+    (r) => r.kind === "SYMBOL"
+  );
+  assert.deepEqual(symbols.map((r) => r.id).sort(), [
+    "function:First@new.ts:1",
+    "function:Second@new.ts:2",
+  ]);
+});
+
+// Observe Git calls in the CLI subprocess without changing the parent test runner.
+function appendGitObserver(preloadPath, source) {
+  fs.appendFileSync(
+    preloadPath,
+    `
+const childProcess = require('node:child_process');
+const originalExec = childProcess.execFileSync;
+childProcess.execFileSync = function(command, args, options) {
+  if (command === 'git') { ${source} }
+  return originalExec.call(this, command, args, options);
+};
+`
+  );
+}
+
+test("changed ranges batch Git reads and keep hunks attached to each file", (t) => {
+  const { dir } = identityRepository(t);
+  const second = "space name.ts";
+  fs.copyFileSync(path.join(dir, "example.ts"), path.join(dir, second));
+  identityGit(dir, "add", second);
+  identityGit(dir, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "second file");
+  identityGit(dir, "update-ref", "refs/remotes/origin/main", "HEAD");
+  for (const [file, before, after] of [
+    ["example.ts", "return 1", "return 3"],
+    [second, "return 2", "return 4"],
+  ]) {
+    const target = path.join(dir, file);
+    fs.writeFileSync(target, fs.readFileSync(target, "utf8").replace(before, after));
+  }
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  const logPath = path.join(dir, "git-calls.log");
+  appendGitObserver(
+    preloadPath,
+    `require('node:fs').appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(args) + '\\n');`
+  );
+  const result = runCli(["collab", "claim", "--files", "example.ts", second, "--json"], {
+    cwd: dir,
+    env: hostedEnv(),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const calls = readCollaborationLog(logPath);
+  const diffs = calls.filter((args) => args.includes("--unified=0"));
+  assert.equal(diffs.length, 1);
+  assert.deepEqual(diffs[0].slice(diffs[0].indexOf("--") + 1), ["example.ts", second]);
+  assert.equal(
+    calls.filter((args) => args.includes("ls-files") && args.includes("example.ts")).length,
+    1
+  );
+  assert.deepEqual(
+    JSON.parse(result.stdout)
+      .state.resources.filter((r) => r.kind === "SYMBOL")
+      .map((r) => r.id)
+      .sort(),
+    ["function:AccountTab@example.ts:1", "function:OtherTab@space name.ts:5"]
+  );
+});
+
+test("guard detects a gone upstream without using localized tracking text", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  identityGit(dir, "remote", "add", "origin", path.join(dir, "unused-remote"));
+  identityGit(dir, "config", "branch.topic/sibling.remote", "origin");
+  identityGit(dir, "config", "branch.topic/sibling.merge", "refs/heads/topic/sibling");
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const Changed = 1;\n");
+  identityGit(sibling, "add", "example.ts");
+  identityGit(sibling, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "sibling change");
+  const preloadPath = writeHostedGoGuardPreload(dir);
+  appendGitObserver(
+    preloadPath,
+    `if (args.includes('--format=%(upstream:track)')) return '[disparu]\\n';`
+  );
+  const options = { cwd: dir, env: hostedEnv(), nodeArgs: ["-r", preloadPath] };
+  const result = runCli(["collab", "guard", "--files", "example.ts", "--json"], options);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout).localConflicts, []);
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const Dirty = 2;\n");
+  const dirty = runCli(["collab", "guard", "--files", "example.ts", "--json"], options);
+  assert.equal(JSON.parse(dirty.stdout).localConflicts[0].resource.id, "example.ts");
+});
+
+test("guard excludes its own worktree listed through a symlink", (t) => {
+  const { dir } = identityRepository(t);
+  const alias = path.join(path.dirname(dir), "alias");
+  fs.symlinkSync(dir, alias, "dir");
+  fs.writeFileSync(path.join(dir, "example.ts"), "export const Dirty = 1;\n");
+  const preloadPath = writeHostedGoGuardPreload(dir);
+  appendGitObserver(
+    preloadPath,
+    `if (args.includes('worktree') && args.includes('list')) {
+    return originalExec.call(this, command, args, options).replace('worktree ' + ${JSON.stringify(fs.realpathSync(dir))} + '\\0', 'worktree ' + ${JSON.stringify(alias)} + '\\0');
+  }`
+  );
+  const result = runCli(["collab", "guard", "--files", "example.ts", "--json"], {
+    cwd: dir,
+    env: hostedEnv(),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout).localConflicts, []);
+});
+
+for (const marker of ["bare", "prunable", "prunable gitdir file points to non-existent location"]) {
+  test(`guard skips worktree entries marked ${marker}`, (t) => {
+    const { dir, sibling } = identityRepository(t);
+    fs.writeFileSync(path.join(sibling, "example.ts"), "export const Dirty = 1;\n");
+    const preloadPath = writeHostedGoGuardPreload(dir);
+    appendGitObserver(
+      preloadPath,
+      `if (args.includes('worktree') && args.includes('list')) {
+      return 'worktree ' + ${JSON.stringify(sibling)} + '\\0' + ${JSON.stringify(marker)} + '\\0\\0';
+    }`
+    );
+    const result = runCli(["collab", "guard", "--files", "example.ts", "--json"], {
+      cwd: dir,
+      env: hostedEnv(),
+      nodeArgs: ["-r", preloadPath],
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.deepEqual(JSON.parse(result.stdout).localConflicts, []);
+  });
+}
+
+test("guard does not list siblings when there are no selected files", (t) => {
+  const { dir } = identityRepository(t);
+  const preloadPath = writeHostedGoGuardPreload(dir);
+  const logPath = path.join(dir, "worktree-list.log");
+  appendGitObserver(
+    preloadPath,
+    `if (args.includes('worktree') && args.includes('list')) require('node:fs').writeFileSync(${JSON.stringify(logPath)}, 'called');`
+  );
+  const result = runCli(
+    ["collab", "guard", "--profile", "pre-commit", "--resource", "SURFACE:example", "--json"],
+    {
+      cwd: dir,
+      env: hostedEnv(),
+      nodeArgs: ["-r", preloadPath],
+    }
+  );
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual(JSON.parse(result.stdout).localConflicts, []);
+  assert.equal(fs.existsSync(logPath), false);
+});
+
+test("workflow start migrates shared-actor leases before it saves the per-worktree actor (Codex P2 on #172)", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  fs.writeFileSync(
+    preloadPath,
+    fs.readFileSync(preloadPath, "utf8").replace("decision: 'BLOCKED'", "decision: 'CLEAR'")
+  );
+  const logPath = path.join(dir, "workflow-migration.log");
+  const state = createEmptyCollaborationState();
+  state.actorId = "session_1";
+  state.leases = [
+    { id: "legacy", status: "ACTIVE", mode: "EXCLUSIVE", resources: [], expiresAt: null },
+  ];
+  saveCollaborationState(state, sibling);
+  const result = runCli(
+    [
+      "workflow",
+      "start",
+      "--goal",
+      "Migrate first",
+      "--id",
+      "wf-migrate",
+      "--skip-agent-context",
+      "--json",
+    ],
+    {
+      cwd: sibling,
+      env: hostedEnv({ SNIPARA_AGENT_ID: "", SNIPARA_TEST_COLLAB_LOG: logPath }),
+      nodeArgs: ["-r", preloadPath],
+    }
+  );
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stderr, /Released 1 of 1 leases recorded under the shared actor/);
+  const release = readCollaborationLog(logPath).find(
+    (r) => r.method === "PATCH" && r.path.endsWith("/legacy")
+  );
+  assert.equal(release?.body.actorId, "session_1");
+  assert.equal(release?.body.action, "release");
+  const saved = loadCollaborationState(sibling);
+  assert.equal(saved.leases.find((l) => l.id === "legacy").status, "RELEASED");
+  assert.equal(saved.actorId.startsWith("session_1:wt-"), true);
 });

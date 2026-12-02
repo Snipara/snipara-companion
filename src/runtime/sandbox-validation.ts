@@ -1,5 +1,6 @@
 /** Public Sandbox CLI adapter. No account, provider credentials or local fallback. */
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { gitState, CHECK_RECEIPT_SCHEMA } from "../commands/review";
 import { expectedSandboxScope } from "./sandbox-identity";
 import { managedValidationScope } from "../contracts/project-intelligence";
 import {
@@ -326,6 +327,22 @@ export async function invokeSandboxValidation(
       };
     }
   }
+  // Capture before launch, never bind historical/reused unbound output to today's HEAD.
+  let candidate: ReturnType<typeof gitState> | undefined;
+  let workspace: string | undefined;
+  let profile: string | undefined;
+  let requestText: string | undefined;
+  if (action === "run" && options.request) {
+    try {
+      requestText = fs.readFileSync(options.request, "utf8");
+      const request = JSON.parse(requestText);
+      workspace = fs.realpathSync(request.workspace);
+      profile = typeof request.profile === "string" ? request.profile : "python";
+      candidate = gitState(workspace, { untracked: true });
+    } catch {
+      /* A non-Git workspace cannot supply a commit check. */
+    }
+  }
   let child: { stdout: string; stderr: string; status: number | null };
   const timeoutMs = diagnostic
     ? ((options.probeTimeoutSeconds ?? DEFAULT_PROBE_TIMEOUT_SECONDS) +
@@ -527,6 +544,60 @@ export async function invokeSandboxValidation(
       (action === "diagnose" && result.ready !== true) ||
       (action === "run" && (result.status !== "passed" || result.cleanup_complete !== true)) ||
       (scoped && workReuse?.state === "needs_review");
+    if (
+      action === "run" &&
+      !failed &&
+      child.status === 0 &&
+      candidate &&
+      workspace &&
+      !candidate.dirty &&
+      workReuse?.state !== "reused" &&
+      result.exit_code === 0 &&
+      result.backend === "docker"
+    ) {
+      try {
+        const after = gitState(workspace, { untracked: true });
+        if (
+          !after.dirty &&
+          after.tree === candidate.tree &&
+          after.commit === candidate.commit &&
+          (result.workspace === undefined ||
+            (typeof result.workspace === "string" &&
+              fs.realpathSync(result.workspace) === workspace)) &&
+          fs.readFileSync(options.request!, "utf8") === requestText
+        ) {
+          const binding = {
+            schema: CHECK_RECEIPT_SCHEMA,
+            name: profile!,
+            ok: true,
+            tree: candidate.tree,
+            commit: candidate.commit,
+            dirty: false,
+            at: new Date().toISOString(),
+            runId: result.run_id,
+          };
+          const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+            cwd: workspace,
+            encoding: "utf8",
+            stdio: ["ignore", "pipe", "pipe"],
+          }).trim();
+          const directory = path.join(root, ".snipara", "validation", "companion-checks");
+          fs.mkdirSync(directory, { recursive: true });
+          const runName = String(result.run_id ?? candidate.tree.slice(0, 12))
+            .replace(/[^A-Za-z0-9._-]/g, "_")
+            .slice(0, 80);
+          fs.writeFileSync(
+            path.join(directory, `${runName}.json`),
+            `${JSON.stringify(binding, null, 2)}\n`
+          );
+          result.git_tree = candidate.tree;
+          result.git_commit = candidate.commit;
+          result.git_dirty = false;
+        }
+      } catch {
+        /* The run remains valid, but without a binding it is not a commit check. */
+      }
+    }
     return { exitCode: failed ? 2 : (child.status ?? 2), result: sanitizeDiagnostics(result) };
   } catch {
     if (scoped)

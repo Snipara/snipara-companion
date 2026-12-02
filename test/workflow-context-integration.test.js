@@ -26,6 +26,15 @@ function fixture(t, plan) {
     preload,
     `
     const fs = require('node:fs');
+    let releaseJournal;
+    const feedbackStarted = new Promise((resolve) => { releaseJournal = resolve; });
+    const originalOpen = fs.openSync;
+    fs.openSync = function(file, ...args) {
+      if (process.env.IT_FAILURE === 'phase-concurrency' && typeof file === 'string' &&
+          /[\\\\/]\\.current-.*\\.tmp$/.test(file))
+        fs.appendFileSync(process.env.IT_CALLS, JSON.stringify({name:'local_workflow_write'}) + '\\n');
+      return originalOpen.call(this, file, ...args);
+    };
     globalThis.fetch = async (url, init = {}) => {
       if (process.env.IT_FAILURE === 'offline') throw new Error('fixture offline');
       if (!String(url).includes('/mcp/')) return new Response('{}', {status: 404});
@@ -34,7 +43,19 @@ function fixture(t, plan) {
       if (process.env.IT_FAILURE === 'deadline' && name === 'snipara_context_query')
         return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('fixture deadline aborted')), {once:true}));
       fs.appendFileSync(process.env.IT_CALLS, JSON.stringify({name, args}) + '\\n');
+      if (process.env.IT_FAILURE === 'phase-concurrency') {
+        if (name === 'snipara_memory_outcome') releaseJournal();
+        if (name === 'snipara_journal_append') {
+          let timer;
+          try {
+            await Promise.race([feedbackStarted, new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error('feedback did not start concurrently')), 1000);
+            })]);
+          } finally { clearTimeout(timer); }
+        }
+      }
       let data = {};
+      if (name === 'snipara_journal_append') data = {success:true, entry_id:'checkpoint'};
       if (name === 'snipara_decompose') data = {sub_queries: [{query:'alpha'}, {query:'beta'}]};
       if (name === 'snipara_context_query') data = {
         section_refs: [{chunk_id: 'chunk_' + args.query}], sections: [], total_tokens: 10
@@ -747,4 +768,45 @@ test("a --done-by task reset by task-retry needs its own context receipt again",
   const phase = f.run(["workflow", "phase-commit", "code", "--summary", "Nothing ran", "--json"]);
   assert.notEqual(phase.status, 0);
   assert.match(phase.stderr, /must load its required context before phase completion/);
+});
+
+test("phase-commit skips guard recalls when there is no intent to confirm", (t) => {
+  const f = fixture(t, {
+    phases: [{ id: "code", title: "Update CLI", files: ["packages/cli/src/index.ts"] }],
+  });
+  const result = f.run(["workflow", "phase-commit", "code", "--summary", "CLI updated"]);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stdout, /Snipara Memory Guard: skipped: nothing to confirm/);
+  assert.equal(f.calls().filter((call) => call.name === "snipara_recall").length, 0);
+  assert.equal(f.calls().filter((call) => call.name === "snipara_get_automation_events").length, 0);
+});
+
+test("phase-commit writes its complete receipt once and overlaps journal with feedback", (t) => {
+  const f = fixture(t, { phases: [{ id: "code", title: "Update CLI" }] });
+  const result = f.run(
+    [
+      "workflow",
+      "phase-commit",
+      "code",
+      "--summary",
+      "CLI updated",
+      "--memory-helped",
+      "memory-example",
+      "--json",
+      "--detail",
+    ],
+    "phase-concurrency"
+  );
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.journal.status, "ok");
+  assert.equal(payload.memory.send, "sent");
+  // The receipt is complete on its first write; a later step (coordination release) writes again.
+  assert.ok(f.calls().filter((call) => call.name === "local_workflow_write").length <= 2);
+  assert.deepEqual(f.state().phaseCommitReceipts[0].whyCapture, payload.whyCapture);
+  const journal = f.calls().find((call) => call.name === "snipara_journal_append");
+  assert.match(journal.args.text, /Checkpoint: workflow:phase-commit/);
+  const feedback = f.calls().find((call) => call.name === "snipara_memory_outcome");
+  assert.deepEqual(feedback.args.memory_ids, ["memory-example"]);
+  assert.equal(feedback.args.verdicts["memory-example"], "helped");
 });

@@ -108,6 +108,7 @@ import {
 import { buildDecisionApplyReport, type DecisionApplyItem } from "./decision-apply";
 import { workflowEfficiencyCommand, efficiencyFailureReason } from "./workflow-efficiency";
 import { printWorkflowReceipt } from "./workflow-receipt";
+import { staleReceiptStatus } from "./review";
 import { buildPhaseBrief, phasePlanAdvice, unseenPlanAdvice } from "./workflow-phase-brief";
 import {
   briefSummary,
@@ -122,7 +123,7 @@ import {
   type PhaseOutcomePayload,
   type SourcePointer,
 } from "../runtime/memory-sources";
-import { memoryGuardCheckCommand, runMemoryGuardCheck } from "./memory-guard";
+import { memoryGuardCheckCommand } from "./memory-guard";
 import {
   loadCollaborationState,
   readRepositoryId,
@@ -12799,7 +12800,14 @@ async function printPhaseStartReceipt(
     /* Missing hosted configuration keeps the local task brief usable. */
   }
   const result = await buildPhaseBrief(phase, { client, local, timeoutMs });
-  printWorkflowReceipt(state, "phase-start", { ...payload, ...result }, options, phase.id);
+  const receiptStatus = staleReceiptStatus();
+  printWorkflowReceipt(
+    state,
+    "phase-start",
+    { ...payload, ...result, ...(receiptStatus ? { receiptStatus } : {}) },
+    options,
+    phase.id
+  );
 }
 
 function enforcesWorkflowEfficiency(state: ManagedWorkflowState): boolean {
@@ -12811,7 +12819,7 @@ function enforcesWorkflowEfficiency(state: ManagedWorkflowState): boolean {
 }
 
 /**
- * The phase-commit of a long host session records its checkpoint even when the cached-inclusive
+ * The phase-commit of a long host session records its checkpoint even when the weighted
  * input passed its limit. The stop that goes with it is here: this thread does not open another
  * phase unless the user decided otherwise. A fresh thread measures its own usage and passes.
  */
@@ -12827,7 +12835,7 @@ async function assertEfficiencyAllowsNextPhase(
   });
   // A partial measurement is a lower bound: what it counted already passed the limit.
   if (!report.exceeded.includes("maxInputTokens")) return;
-  const figures = `input=${report.totals.inputTokens} (cached=${report.totals.cachedInputTokens}), responses=${report.totals.responses}`;
+  const figures = `input=${report.totals.inputTokens} (cached=${report.totals.cachedInputTokens}, weighted=${Math.round(report.totals.weightedInputTokens)}), responses=${report.totals.responses}`;
   if (accepted) {
     console.error(
       `Workflow efficiency excess accepted for this phase: maxInputTokens; ${figures}.`
@@ -13326,7 +13334,7 @@ export async function workflowTaskCommitCommand(options: {
   printKeyValue("Attempt:", `${task.attempt}/${task.maxAttempts}`);
   if (retryAvailable) {
     console.log(
-      `Retry with: snipara-companion workflow task-retry ${phase.id} ${task.id} --reason '<what to change>'`
+      `Retry with: snipara-companion workflow task-retry ${phase.id} ${task.id} -r "<what should change>"`
     );
   } else if (task.status === "blocked") {
     console.log(
@@ -13750,10 +13758,12 @@ export async function workflowResumeCommand(options: {
     );
   }
 
+  const receiptStatusNow = staleReceiptStatus();
   const payload = {
     workflow: projectWorkflowResumeMetadata(state),
     workflow_projection: { redacted: true, rawStateFile: false },
     continuity,
+    ...(receiptStatusNow ? { receiptStatus: receiptStatusNow } : {}),
     task_contexts: taskContexts,
     task_context_errors: taskContextErrors,
     pending_decision_count: localSessionSnapshot?.decisions.pendingCount ?? null,
@@ -13790,6 +13800,7 @@ export async function workflowResumeCommand(options: {
   }
 
   console.log(chalk.bold("Workflow Resume"));
+  if (payload.receiptStatus) console.log(payload.receiptStatus.message);
   console.log(formatWorkflowContinuity(continuity));
   printManagedWorkflowState(
     projectWorkflowResumeMetadata(state),
@@ -13848,6 +13859,25 @@ async function loadWorkflowWhatChangedResume(state: ManagedWorkflowState): Promi
       recentFiles: phase?.files?.slice(0, 12) ?? [],
       limit: 10,
     });
+    // This hosted advice has no corresponding CLI command; do not ask users to confirm it.
+    const unactionable =
+      "Confirm the requested branch has recent review packs before relying on this surface.";
+    data.whatChanged.recommendedActions = data.whatChanged.recommendedActions.filter(
+      (action) => action !== unactionable
+    );
+    if (data.whatChanged.nextActions)
+      data.whatChanged.nextActions = data.whatChanged.nextActions.filter(
+        (action) => action.label !== unactionable
+      );
+    const continuity = (
+      data.whatChanged as TeamSyncChangesResponse["whatChanged"] & {
+        continuity?: { nextActions?: Array<{ label: string }> };
+      }
+    ).continuity;
+    if (continuity?.nextActions)
+      continuity.nextActions = continuity.nextActions.filter(
+        (action) => action.label !== unactionable
+      );
     return {
       data,
       receipt: {
@@ -14451,9 +14481,9 @@ function phaseCommitMemoryLines(input: {
   return lines;
 }
 
-export async function workflowPhaseCommitCommand(options: {
+export async function workflowPhaseCommitCommand(input: {
   phaseId: string;
-  summary: string;
+  summary?: string;
   decision?: string;
   why?: string;
   alternatives?: string[];
@@ -14471,6 +14501,9 @@ export async function workflowPhaseCommitCommand(options: {
   memoryMisled?: string[];
 }): Promise<void> {
   const state = readRequiredWorkflowState();
+  const phase = findWorkflowPhase(state, input.phaseId);
+  const outcome = input.outcome ?? "completed";
+  const options = { ...input, summary: input.summary?.trim() || `${phase.title}: ${outcome}` };
   if (enforcesWorkflowEfficiency(state)) {
     const efficiency = await workflowEfficiencyCommand({
       profile: "full",
@@ -14480,9 +14513,7 @@ export async function workflowPhaseCommitCommand(options: {
     // Stop only on measured excess. Missing local usage records (no Codex root thread and
     // no Claude Code session transcript) cannot prove a breach, so they are reported on
     // stderr and do not block the phase.
-    // Total input counts the cached context every response re-reads: in a long host session
-    // it passes the limit after a few responses whatever the workflow did. Refusing the
-    // checkpoint does not shrink that context, so the phase is recorded and the stop moves
+    // Preserve the phase checkpoint when weighted input exceeds the limit; the stop moves
     // to the next phase-start (see assertEfficiencyAllowsNextPhase).
     const blocking = efficiency.report.exceeded.filter((key) => key !== "maxInputTokens");
     if (blocking.length > 0) {
@@ -14491,7 +14522,7 @@ export async function workflowPhaseCommitCommand(options: {
     if (efficiency.report.exceeded.length > 0) {
       const totals = efficiency.report.totals;
       console.error(
-        `Workflow efficiency stop condition: maxInputTokens exceeded; input=${totals.inputTokens} (cached=${totals.cachedInputTokens}), responses=${totals.responses}. The phase is recorded as a checkpoint. Report these figures to the user and continue in a fresh thread; the next phase-start is refused in this one without --accept-efficiency-excess.`
+        `Workflow efficiency stop condition: maxInputTokens exceeded; input=${totals.inputTokens} (cached=${totals.cachedInputTokens}, weighted=${Math.round(totals.weightedInputTokens)}), responses=${totals.responses}. The phase is recorded as a checkpoint. Report these figures to the user and continue in a fresh thread; the next phase-start is refused in this one without --accept-efficiency-excess.`
       );
     }
     if (efficiency.report.coverage.status !== "complete") {
@@ -14500,8 +14531,6 @@ export async function workflowPhaseCommitCommand(options: {
       );
     }
   }
-  const phase = findWorkflowPhase(state, options.phaseId);
-  const outcome = options.outcome ?? "completed";
   if (outcome === "completed") {
     for (const task of workflowTasks(phase).filter(
       (item) => item.contextRequest && item.status !== "skipped" && !closedElsewhere(item)
@@ -14524,12 +14553,9 @@ export async function workflowPhaseCommitCommand(options: {
     );
   }
 
-  const guard = await runMemoryGuardCheck({
-    trigger: "commit",
-    files,
-    strict: true,
-  });
-  if (guard.shouldBlock) throw new Error(`Memory Guard blocked phase commit: ${guard.blockReason}`);
+  // No intent, command or destructive action is proposed here, so this guard cannot require
+  // confirmation. Explicit guard commands retain their recalls and confirmation checks.
+  if (!options.json) console.log("Snipara Memory Guard: skipped: nothing to confirm");
 
   const durableSummary = briefSummary(
     buildWorkflowPhaseCommitSummary({
@@ -14608,6 +14634,8 @@ export async function workflowPhaseCommitCommand(options: {
     result,
     capturedAt: now,
   });
+  const whyCapture = taskCommitWhyCaptureReceipt(result, "phase_commit");
+  phaseCommitReceipt.whyCapture = whyCapture;
   state.phaseCommitReceipts = [
     ...(state.phaseCommitReceipts ?? []).filter((receipt) => receipt.phaseId !== phase.id),
     phaseCommitReceipt,
@@ -14628,16 +14656,35 @@ export async function workflowPhaseCommitCommand(options: {
     committedAt: now,
   };
   writeWorkflowState(state);
-  const judgmentReceipts = await closeManagedWorkflowJudgment({
-    state,
-    summary: options.summary,
-    outcome,
-    files,
-    evidence: options.evidence,
-    sourceRef: `workflow:${state.workflowId}:phase:${phase.id}`,
-    trigger: "snipara-companion workflow phase-commit",
-    requireEvidence: true,
-  });
+  const [judgmentReceipts, journal, memoryOutcome] = await Promise.all([
+    closeManagedWorkflowJudgment({
+      state,
+      summary: options.summary,
+      outcome,
+      files,
+      evidence: options.evidence,
+      sourceRef: `workflow:${state.workflowId}:phase:${phase.id}`,
+      trigger: "snipara-companion workflow phase-commit",
+      requireEvidence: true,
+    }),
+    appendJournalCheckpoint({
+      action: "workflow:phase-commit",
+      summary: options.summary,
+      outcome,
+      workflowId: state.workflowId,
+      phaseId: phase.id,
+      phaseTitle: phase.title,
+      files,
+    }),
+    sendPhaseMemoryOutcome({
+      state,
+      phaseId: phase.id,
+      startedAt: phase.startedAt ?? state.createdAt,
+      outcome,
+      helped: options.memoryHelped,
+      misled: options.memoryMisled,
+    }),
+  ]);
   const shouldCompleteTeamSyncWork = outcome === "completed" && state.status === "completed";
   const completedTeamSyncWork = shouldCompleteTeamSyncWork
     ? completeTeamSyncStateFromEvidence(process.cwd(), {
@@ -14647,15 +14694,6 @@ export async function workflowPhaseCommitCommand(options: {
         reason: `Workflow ${state.workflowId} completed after phase ${phase.id} phase-commit.`,
       })
     : [];
-  const journal = await appendJournalCheckpoint({
-    action: "workflow:phase-commit",
-    summary: options.summary,
-    outcome,
-    workflowId: state.workflowId,
-    phaseId: phase.id,
-    phaseTitle: phase.title,
-    files,
-  });
   const producerLoopArtifact = writeProducerLoopArtifact({
     kind: "workflow_phase_commit",
     command: "workflow phase-commit",
@@ -14668,9 +14706,6 @@ export async function workflowPhaseCommitCommand(options: {
     journalAttempted: true,
     teamSyncCompletionAttempted: shouldCompleteTeamSyncWork,
   });
-  const whyCapture = taskCommitWhyCaptureReceipt(result, "phase_commit");
-  phaseCommitReceipt.whyCapture = whyCapture;
-  writeWorkflowState(state);
   const coordinationRelease = await releaseWorkflowCoordination(
     state,
     `Workflow ${state.workflowId} phase ${phase.id} phase-commit.`
@@ -14722,14 +14757,6 @@ export async function workflowPhaseCommitCommand(options: {
   }
   writeOptionalWorkflowSessionSnapshot();
 
-  const memoryOutcome = await sendPhaseMemoryOutcome({
-    state,
-    phaseId: phase.id,
-    startedAt: phase.startedAt ?? state.createdAt,
-    outcome,
-    helped: options.memoryHelped,
-    misled: options.memoryMisled,
-  });
   const hostedCounts = hostedPhaseCommitCounts(result, phaseCommitReceipt);
   const memoryCounts = {
     sources: memorySources.length,
@@ -14762,10 +14789,19 @@ export async function workflowPhaseCommitCommand(options: {
     memoryCounts,
     memoryLines
   );
+  if (!options.json && outcome === "blocked") {
+    for (const task of workflowTasks(phase).filter(
+      (item) => item.status === "blocked" && item.attempt < item.maxAttempts
+    )) {
+      console.log(
+        `Retry with: snipara-companion workflow task-retry ${phase.id} ${task.id} -r "<what should change>"`
+      );
+    }
+  }
 }
 
-export async function finalCommitCommand(options: {
-  summary: string;
+export async function finalCommitCommand(input: {
+  summary?: string;
   decision?: string;
   why?: string;
   alternatives?: string[];
@@ -14781,7 +14817,11 @@ export async function finalCommitCommand(options: {
   sources?: string[];
 }): Promise<void> {
   const state = readWorkflowState();
-  const outcome = options.outcome ?? "completed";
+  const outcome = input.outcome ?? "completed";
+  const options = {
+    ...input,
+    summary: input.summary?.trim() || `${state?.goal?.trim() || "final-commit"}: ${outcome}`,
+  };
   if (outcome === "completed" && state) {
     for (const phase of state.phases) {
       if (

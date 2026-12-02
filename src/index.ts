@@ -3148,6 +3148,10 @@ workflow
   .description(
     "Create a local Snipara workflow state from a visible LLM plan (prefer JSON for stable phase ids)"
   )
+  .addHelpText(
+    "after",
+    '\nPlan JSON example: {"phases":[{"id":"build","title":"Build","files":["src/app.ts"],"tasks":[{"id":"edit","title":"Edit","files":["src/app.ts"]}]}]}'
+  )
   .option("-g, --goal <goal>", "Workflow goal")
   .option(
     "--plan-file <file>",
@@ -3484,7 +3488,11 @@ workflow
   .option("--constraint <constraint>", "Decision constraint; repeatable", collectOption, [])
   .option("--observed-outcome <outcome>", "Observed result, distinct from execution status")
   .option("-c, --category <category>", "Memory category", "workflow-task")
-  .option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned", "completed")
+  .addOption(
+    new Option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned")
+      .choices(["completed", "partial", "blocked", "abandoned"])
+      .default("completed")
+  )
   .option("-f, --files <files...>", "Files touched")
   .option(
     "--evidence <evidence>",
@@ -3586,14 +3594,18 @@ workflow
   .command("phase-commit")
   .description("Persist a phase outcome; FULL workflows enforce efficiency before advancing")
   .argument("<phaseId>", "Workflow phase id")
-  .requiredOption("-s, --summary <summary>", "Phase outcome summary")
+  .option("-s, --summary <summary>", "Phase outcome summary; defaults to <phase title>: <outcome>")
   .option("--decision <decision>", "Decision text; defaults to summary when --why is set")
   .option("--why <why>", "Decision rationale; never inferred when absent")
   .option("--alternative <alternative>", "Rejected alternative; repeatable", collectOption, [])
   .option("--constraint <constraint>", "Decision constraint; repeatable", collectOption, [])
   .option("--observed-outcome <outcome>", "Observed result, distinct from execution status")
   .option("-c, --category <category>", "Memory category", "phase-commit")
-  .option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned", "completed")
+  .addOption(
+    new Option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned")
+      .choices(["completed", "partial", "blocked", "abandoned"])
+      .default("completed")
+  )
   .option("-f, --files <files...>", "Files touched")
   .option(
     "--evidence <evidence>",
@@ -3647,14 +3659,21 @@ workflow
 workflow
   .command("final-commit")
   .description("Persist the final workflow outcome and close the local workflow state")
-  .requiredOption("-s, --summary <summary>", "Final outcome summary")
+  .option(
+    "-s, --summary <summary>",
+    "Final outcome summary; defaults to <workflow goal>: <outcome>"
+  )
   .option("--decision <decision>", "Decision text; defaults to summary when --why is set")
   .option("--why <why>", "Decision rationale; never inferred when absent")
   .option("--alternative <alternative>", "Rejected alternative; repeatable", collectOption, [])
   .option("--constraint <constraint>", "Decision constraint; repeatable", collectOption, [])
   .option("--observed-outcome <outcome>", "Observed result, distinct from execution status")
   .option("-c, --category <category>", "Memory category", "final-commit")
-  .option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned", "completed")
+  .addOption(
+    new Option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned")
+      .choices(["completed", "partial", "blocked", "abandoned"])
+      .default("completed")
+  )
   .option("-f, --files <files...>", "Files touched")
   .option(
     "--evidence <evidence>",
@@ -4332,7 +4351,7 @@ collaboration
   .option("-r, --resource <resources...>", "Explicit resources in KIND:id format")
   .option("-m, --mode <mode>", "WATCH|ADVISORY|REQUIRES_ACK|EXCLUSIVE|HARD_BLOCK", "ADVISORY")
   .option("--reason <reason>", "Why the resource is claimed")
-  .option("--ttl-seconds <seconds>", "Lease TTL in seconds")
+  .option("--ttl-seconds <seconds>", "Lease TTL in seconds (default: 14400 / 4 hours)")
   .option("--actor <actor>", "Developer or agent display name")
   .option("--actor-id <actorId>", "Stable developer or agent id")
   .option("--actor-type <actorType>", "HUMAN|AGENT|SYSTEM", "AGENT")
@@ -5500,7 +5519,11 @@ program
   .description("Persist durable outcomes after meaningful task work, not every git commit")
   .requiredOption("-s, --summary <summary>", "Task summary")
   .option("-c, --category <category>", "Category")
-  .option("-o, --outcome <outcome>", "Outcome", "completed")
+  .addOption(
+    new Option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned")
+      .choices(["completed", "partial", "blocked", "abandoned"])
+      .default("completed")
+  )
   .option("-f, --files <files...>", "Files touched")
   .option(
     "--source <path[#heading]>",
@@ -5523,14 +5546,21 @@ program
 program
   .command("final-commit")
   .description("Persist the final managed workflow outcome through snipara_end_of_task_commit")
-  .requiredOption("-s, --summary <summary>", "Final outcome summary")
+  .option(
+    "-s, --summary <summary>",
+    "Final outcome summary; defaults to <workflow goal>: <outcome>"
+  )
   .option("--decision <decision>", "Decision text; defaults to summary when --why is set")
   .option("--why <why>", "Decision rationale; never inferred when absent")
   .option("--alternative <alternative>", "Rejected alternative; repeatable", collectOption, [])
   .option("--constraint <constraint>", "Decision constraint; repeatable", collectOption, [])
   .option("--observed-outcome <outcome>", "Observed result, distinct from execution status")
   .option("-c, --category <category>", "Category", "final-commit")
-  .option("-o, --outcome <outcome>", "Outcome", "completed")
+  .addOption(
+    new Option("-o, --outcome <outcome>", "completed|partial|blocked|abandoned")
+      .choices(["completed", "partial", "blocked", "abandoned"])
+      .default("completed")
+  )
   .option("-f, --files <files...>", "Files touched")
   .option(
     "--evidence <evidence>",
@@ -5640,11 +5670,17 @@ program
     "Have a separate reviewer (another coding client, read-only) read the current commit's diff; keeps a receipt bound to the commit"
   )
   .option("-t, --task <task>", "What the change was meant to do (default: the commit message)")
-  .option("--base <ref>", "Review the diff from this ref (default: where the branch left main)")
+  .option(
+    "--base <ref>",
+    "Review from this ref (default: remote default branch merge-base; HEAD^1 if already merged)"
+  )
   .option(
     "--reviewer <command>",
     "Command that reads the brief on stdin and prints findings as JSON (default: codex, else claude; or SNIPARA_REVIEW_COMMAND)"
   )
+  .option("--max-diff-chars <n>", "Diff character limit (1–400000)", "60000")
+  .option("--files <paths...>", "Review only these changed paths (Git pathspecs)")
+  .option("--exclude <paths...>", "Exclude these changed paths (Git pathspecs)")
   .option("--timeout-seconds <seconds>", "Give up after this long", "600")
   .option("--no-memory", "Do not add the project's recorded memories about the task to the brief")
   .option("--json", "Print the receipt as JSON")
@@ -5666,6 +5702,9 @@ program
     process.exitCode = await reviewCommand({
       task: options.task,
       base: options.base,
+      maxDiffChars: Number(options.maxDiffChars),
+      files: options.files,
+      exclude: options.exclude,
       reviewer: options.reviewer,
       timeoutSeconds: Number.parseInt(options.timeoutSeconds, 10),
       memories,
@@ -5676,7 +5715,7 @@ program
 const verdict = program
   .command("verdict")
   .description(
-    "Say what was checked for the current commit: verified, partial or not verified (it qualifies, it does not block)"
+    "Say what was checked for the current commit: verified, partial or not verified; only blocker findings block verified (major and minor do not)"
   )
   .option("--require <state>", "Exit 2 unless the commit reaches this state (verified)")
   .option("--json", "Print JSON")

@@ -2,7 +2,7 @@
  * Separate review of a candidate, and the verdict of a commit.
  *
  * `review` runs a reviewer in a fresh, read-only session (another coding client, or any command) on the diff of
- * the current commit, and keeps a receipt bound to that commit's tree. `verdict` reads the receipts of a tree and
+ * the current commit, and keeps a receipt bound to that commit's tree and per-file diff. `verdict` reads the receipts and
  * says what was checked: verified, partial or not verified. It qualifies, it does not block: the Sandbox and a second
  * model are optional, so the answer states what is missing instead of refusing.
  */
@@ -35,6 +35,13 @@ export type ReviewReceipt = {
   tree: string;
   dirty: boolean;
   base: string;
+  baseRef?: string;
+  coveredFiles?: string[];
+  fileDiffHashes?: Record<string, string>;
+  receipt?: string;
+  truncated?: boolean;
+  unreviewedFiles?: string[];
+  advice?: string;
   reviewer: string;
   /** False for a custom reviewer command: Companion cannot keep it from writing. */
   readOnlyEnforced: boolean;
@@ -49,6 +56,7 @@ export type ReviewReceipt = {
 export type CheckReceipt = {
   schema: typeof CHECK_RECEIPT_SCHEMA;
   name: string;
+  commit?: string;
   ok: boolean;
   tree: string;
   dirty: boolean;
@@ -60,6 +68,17 @@ export type CommitVerdict = {
   tree: string;
   has: string[];
   missing: string[];
+  base?: string;
+  baseRef?: string;
+  coveredFiles: string[];
+  unreviewedFiles: string[];
+  majorFindings: ReviewFinding[];
+  findings: ReviewFinding[];
+  coverage: Array<{
+    file: string;
+    status: "current" | "carried" | "uncovered";
+    receipts: Array<{ receipt?: string; commit: string; createdAt: string }>;
+  }>;
 };
 
 function git(cwd: string, args: string[]): string {
@@ -97,16 +116,57 @@ export function gitState(
   };
 }
 
-function defaultBase(cwd: string): string {
-  for (const ref of ["origin/main", "origin/master", "main", "master"]) {
-    try {
-      const base = git(cwd, ["merge-base", "HEAD", ref]);
-      if (base && base !== git(cwd, ["rev-parse", "HEAD"])) return base;
-    } catch {
-      /* ref absent: try the next one */
-    }
+function defaultBase(cwd: string): { base: string; baseRef: string } {
+  const head = git(cwd, ["rev-parse", "HEAD"]);
+  let remoteHead = "origin/HEAD";
+  try {
+    remoteHead = git(cwd, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+  } catch {
+    /* unset */
   }
-  return git(cwd, ["rev-parse", "HEAD~1"]);
+  for (const ref of [remoteHead, "origin/main", "origin/master", "origin/dev", "main", "master"]) {
+    try {
+      git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
+    } catch {
+      continue;
+    }
+    // Once a default exists, never substitute a stale local branch.
+    const base = git(cwd, ["merge-base", "HEAD", ref]);
+    return base === head
+      ? {
+          base: git(cwd, ["rev-parse", "HEAD^1"]),
+          baseRef: `${ref} (HEAD already contained; using HEAD^1)`,
+        }
+      : { base, baseRef: ref };
+  }
+  return { base: git(cwd, ["rev-parse", "HEAD^1"]), baseRef: "HEAD^1" };
+}
+
+function changedFiles(cwd: string, base: string, filters: string[] = []): string[] {
+  return git(cwd, ["diff", "--no-renames", "--name-only", "-z", `${base}..HEAD`, "--", ...filters])
+    .split("\0")
+    .filter(Boolean);
+}
+
+const DIFF_ARGS = [
+  "diff",
+  "--no-ext-diff",
+  "--no-textconv",
+  "--no-color",
+  "--no-renames",
+  "--full-index",
+  "-D",
+];
+
+function fileDiffHashes(cwd: string, base: string, files: string[]): Record<string, string> {
+  return Object.fromEntries(
+    files.map((file) => [
+      file,
+      createHash("sha256")
+        .update(git(cwd, ["--literal-pathspecs", ...DIFF_ARGS, `${base}..HEAD`, "--", file]))
+        .digest("hex"),
+    ])
+  );
 }
 
 export function buildReviewBrief(input: {
@@ -117,10 +177,12 @@ export function buildReviewBrief(input: {
   diff: string;
   checks?: CheckReceipt[];
   memories?: string[];
+  maxDiffChars?: number;
 }): string {
+  const limit = input.maxDiffChars ?? MAX_DIFF_CHARS;
   const diff =
-    input.diff.length > MAX_DIFF_CHARS
-      ? `${input.diff.slice(0, MAX_DIFF_CHARS)}\n[diff cut at ${MAX_DIFF_CHARS} characters of ${input.diff.length}; say so if what you need is beyond it]`
+    input.diff.length > limit
+      ? `${input.diff.slice(0, limit)}\n[diff cut at ${limit} characters of ${input.diff.length}; say so if what you need is beyond it]`
       : input.diff;
   const checks = (input.checks ?? []).map(
     (check) =>
@@ -190,7 +252,7 @@ export function parseReviewerOutput(
   };
 }
 
-function readJsonFiles<T>(directory: string): T[] {
+function readJsonFiles<T>(directory: string, withPath = false): T[] {
   if (!fs.existsSync(directory)) return [];
   const out: T[] = [];
   for (const name of fs
@@ -198,7 +260,10 @@ function readJsonFiles<T>(directory: string): T[] {
     .filter((file) => file.endsWith(".json"))
     .sort()) {
     try {
-      out.push(JSON.parse(fs.readFileSync(path.join(directory, name), "utf8")) as T);
+      const value = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+      out.push(
+        (withPath ? { ...value, receipt: path.join(RECEIPTS, "review", name) } : value) as T
+      );
     } catch {
       /* an unreadable receipt proves nothing: skip it */
     }
@@ -207,19 +272,52 @@ function readJsonFiles<T>(directory: string): T[] {
 }
 
 export function readCheckReceipts(cwd: string): CheckReceipt[] {
-  return readJsonFiles<CheckReceipt>(path.join(cwd, RECEIPTS, "checks")).filter(
-    (receipt) => receipt?.schema === CHECK_RECEIPT_SCHEMA && typeof receipt.tree === "string"
+  let root = cwd;
+  try {
+    root = git(cwd, ["rev-parse", "--show-toplevel"]);
+  } catch {
+    /* non-Git directory */
+  }
+  return [
+    ...readJsonFiles<CheckReceipt>(path.join(cwd, RECEIPTS, "checks")),
+    ...readJsonFiles<CheckReceipt>(path.join(root, ".snipara", "validation", "companion-checks")),
+  ].filter(
+    (receipt) =>
+      receipt?.schema === CHECK_RECEIPT_SCHEMA &&
+      typeof receipt.tree === "string" &&
+      typeof receipt.name === "string" &&
+      typeof receipt.ok === "boolean" &&
+      (receipt.commit === undefined || typeof receipt.commit === "string")
   );
 }
 
 export function readReviewReceipt(cwd: string, tree: string): ReviewReceipt | null {
-  const file = path.join(cwd, RECEIPTS, "review", `${tree}.json`);
-  try {
-    const receipt = JSON.parse(fs.readFileSync(file, "utf8")) as ReviewReceipt;
-    return receipt?.schema === REVIEW_RECEIPT_SCHEMA && receipt.tree === tree ? receipt : null;
-  } catch {
-    return null;
-  }
+  return (
+    readReviewReceipts(cwd, tree).sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0] ?? null
+  );
+}
+
+function readReviewReceipts(cwd: string, tree?: string): ReviewReceipt[] {
+  return readJsonFiles<ReviewReceipt>(path.join(cwd, RECEIPTS, "review"), true).filter(
+    (r) =>
+      r?.schema === REVIEW_RECEIPT_SCHEMA &&
+      typeof r.commit === "string" &&
+      typeof r.tree === "string" &&
+      (tree === undefined || r.tree === tree) &&
+      typeof r.base === "string" &&
+      typeof r.createdAt === "string" &&
+      typeof r.reviewer === "string" &&
+      typeof r.dirty === "boolean" &&
+      Number.isFinite(r.diffChars) &&
+      Number.isFinite(r.reviewedChars) &&
+      (r.coveredFiles === undefined ||
+        (Array.isArray(r.coveredFiles) && r.coveredFiles.every((f) => typeof f === "string"))) &&
+      Array.isArray(r.findings) &&
+      r.findings.every(
+        (f) => f && SEVERITIES.includes(f.severity) && typeof f.summary === "string"
+      ) &&
+      ["pass", "blockers", "unreadable"].includes(r.verdict)
+  );
 }
 
 function writeReceipt(
@@ -235,46 +333,132 @@ function writeReceipt(
   return path.relative(cwd, file);
 }
 
-/** What the receipts of one tree establish. Receipts taken on a tree with uncommitted changes do not count. */
+/** Tree-bound checks and unchanged per-file review coverage. Dirty receipts do not count. */
 export function computeVerdict(input: {
   tree: string;
   dirty: boolean;
   checks: CheckReceipt[];
-  review: ReviewReceipt | null;
+  review?: ReviewReceipt | null;
+  reviews?: ReviewReceipt[];
+  base?: string;
+  baseRef?: string;
+  changedFiles?: string[];
+  dirtyFiles?: string[];
+  fileDiffHashes?: Record<string, string>;
+  commit?: string;
 }): CommitVerdict {
   const has: string[] = [];
   const missing: string[] = [];
-  const checks = input.checks.filter((check) => check.tree === input.tree && !check.dirty);
-  const failed = checks.filter((check) => !check.ok);
+  const checks = input.checks.filter((c) => c.tree === input.tree && c.dirty === false);
+  const isCurrent = (r: ReviewReceipt): boolean =>
+    r.tree === input.tree && (input.base === undefined || r.base === input.base);
+  const matchingFiles = (r: ReviewReceipt): string[] => {
+    const files =
+      r.coveredFiles ?? (r.reviewedChars >= r.diffChars ? (input.changedFiles ?? []) : []);
+    if (isCurrent(r)) return files;
+    return files.filter(
+      (file) =>
+        typeof r.fileDiffHashes?.[file] === "string" &&
+        r.fileDiffHashes[file] === input.fileDiffHashes?.[file]
+    );
+  };
+  const reviews = (input.reviews ?? (input.review ? [input.review] : [])).filter(
+    (r) => !r.dirty && (isCurrent(r) || matchingFiles(r).length > 0)
+  );
+  const failed = checks.filter((c) => !c.ok);
   if (!checks.length)
     missing.push("no check receipt for this tree (run the checks in the Sandbox, or record one)");
-  else if (failed.length)
-    missing.push(`failed checks: ${failed.map((check) => check.name).join(", ")}`);
-  else has.push(`checks passed: ${checks.map((check) => check.name).join(", ")}`);
-  const review =
-    input.review && input.review.tree === input.tree && !input.review.dirty ? input.review : null;
-  const blockers = review?.findings.filter((finding) => finding.severity === "blocker").length ?? 0;
-  if (!review) missing.push("no review receipt for this tree (snipara-companion review)");
-  else if (review.verdict === "unreadable") missing.push("the reviewer's answer could not be read");
-  else if (blockers) missing.push(`the review found ${blockers} blocker${blockers > 1 ? "s" : ""}`);
-  else if (review.reviewedChars < review.diffChars)
-    missing.push(
-      `the review saw only the first ${review.reviewedChars} of ${review.diffChars} characters of the diff`
+  else if (failed.length) missing.push(`failed checks: ${failed.map((c) => c.name).join(", ")}`);
+  else has.push(`checks passed: ${checks.map((c) => c.name).join(", ")}`);
+  // The newest readable review that still covers a file decides that file. On the current tree every
+  // finding counts. A receipt carried from an older tree drops a finding on a changed file it no longer
+  // decides (the file changed or a newer review covers it); a finding with no file, or on a file outside
+  // the diff, stays while the receipt still decides any file, since nothing shows it was resolved.
+  const readable = reviews
+    .filter((r) => r.verdict !== "unreadable")
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  const decidedBy = new Map<string, ReviewReceipt>();
+  for (const r of readable)
+    for (const file of matchingFiles(r)) if (!decidedBy.has(file)) decidedBy.set(file, r);
+  const owners = new Set(decidedBy.values());
+  const changed = new Set(input.changedFiles ?? []);
+  const counted = (r: ReviewReceipt): ReviewFinding[] =>
+    r.findings.filter(
+      (f) =>
+        isCurrent(r) ||
+        (f.file !== undefined && changed.has(f.file) ? decidedBy.get(f.file) === r : owners.has(r))
     );
-  else
-    has.push(
-      `separate review passed (${review.reviewer}${review.readOnlyEnforced ? "" : ", read-only access not enforced"}; ${review.findings.length} finding${review.findings.length === 1 ? "" : "s"}, none blocking)`
+  const findings = readable.flatMap(counted);
+  const majorFindings = findings.filter((f) => f.severity === "major");
+  if (!reviews.length)
+    missing.push("no review receipt for this tree and base (snipara-companion review)");
+  const newestCurrentReadable = readable.find(isCurrent);
+  for (const r of reviews.filter((r) => r.verdict === "unreadable" && isCurrent(r)))
+    if (!newestCurrentReadable || newestCurrentReadable.createdAt < r.createdAt)
+      missing.push("the reviewer's answer could not be read");
+  for (const r of readable) {
+    if (!isCurrent(r) && !owners.has(r)) continue;
+    const kept = counted(r);
+    const blockers = kept.filter((f) => f.severity === "blocker").length;
+    // A "blockers" verdict with no blocker finding to locate stays until a newer review supersedes it.
+    const unlocated = r.verdict === "blockers" && !r.findings.some((f) => f.severity === "blocker");
+    if (blockers || unlocated)
+      missing.push(`the review found ${blockers || 1} blocker${blockers > 1 ? "s" : ""}`);
+    // Old receipts prove the whole range only when the diff was not cut.
+    else if (input.changedFiles === undefined && r.reviewedChars < r.diffChars)
+      missing.push(
+        `the review saw only the first ${r.reviewedChars} of ${r.diffChars} characters of the diff`
+      );
+    else
+      has.push(
+        `separate review passed (${r.reviewer}${r.readOnlyEnforced ? "" : ", read-only access not enforced"}; ${kept.length} finding${kept.length === 1 ? "" : "s"}, none blocking${isCurrent(r) ? "" : `, carried from commit ${r.commit.slice(0, 12)}`})`
+      );
+  }
+  const covered = new Set(decidedBy.keys());
+  const coveredFiles = (input.changedFiles ?? [...covered]).filter((f) => covered.has(f));
+  const unreviewedFiles = (input.changedFiles ?? []).filter((f) => !covered.has(f));
+  if (unreviewedFiles.length)
+    missing.push(`files not covered: ${unreviewedFiles.join(", ")}; use review --files`);
+  const coverage = (input.changedFiles ?? [...covered]).map((file) => {
+    const sources = readable.filter((r) => matchingFiles(r).includes(file));
+    return {
+      file,
+      status: (sources.some(isCurrent) ? "current" : sources.length ? "carried" : "uncovered") as
+        | "current"
+        | "carried"
+        | "uncovered",
+      receipts: sources.map((r) => ({
+        receipt: r.receipt,
+        commit: r.commit,
+        createdAt: r.createdAt,
+      })),
+    };
+  });
+  if (input.dirty) {
+    missing.splice(
+      0,
+      missing.length,
+      `the working tree has uncommitted changes: receipts for commit ${input.commit?.slice(0, 12) ?? "HEAD"} do not count because these files are modified: ${(input.dirtyFiles ?? []).slice(0, 10).join(", ")}`
     );
-  if (input.dirty)
-    missing.push(
-      "the working tree has uncommitted changes: receipts describe the last commit, not what is on disk"
-    );
+  }
   const state = !missing.length
     ? "verified"
-    : !checks.length && !review
+    : !checks.length && !reviews.length && !input.dirty
       ? "not_verified"
       : "partial";
-  return { state, tree: input.tree, has, missing };
+  return {
+    state,
+    tree: input.tree,
+    base: input.base,
+    baseRef: input.baseRef,
+    coveredFiles,
+    unreviewedFiles,
+    majorFindings,
+    findings,
+    coverage,
+    has,
+    missing,
+  };
 }
 
 function findExecutable(name: string): string | null {
@@ -364,6 +548,9 @@ export function resolveReviewer(
 export async function reviewCommand(options: {
   task?: string;
   base?: string;
+  maxDiffChars?: number;
+  files?: string[];
+  exclude?: string[];
   reviewer?: string;
   timeoutSeconds?: number;
   memories?: string[];
@@ -372,7 +559,20 @@ export async function reviewCommand(options: {
 }): Promise<number> {
   const cwd = options.cwd ?? process.cwd();
   const state = gitState(cwd);
-  const base = options.base ?? defaultBase(cwd);
+  const { base, baseRef } = options.base
+    ? {
+        base: git(cwd, ["rev-parse", "--verify", `${options.base}^{commit}`]),
+        baseRef: options.base,
+      }
+    : defaultBase(cwd);
+  const maxDiffChars = options.maxDiffChars ?? MAX_DIFF_CHARS;
+  if (!Number.isInteger(maxDiffChars) || maxDiffChars < 1 || maxDiffChars > 400_000)
+    throw new Error("Invalid --max-diff-chars: expected an integer from 1 to 400000");
+  const filters = [
+    ...(options.files ?? []),
+    ...(options.exclude ?? []).map((f) => `:(exclude)${f}`),
+  ];
+  const files = changedFiles(cwd, base, filters);
   const task = options.task?.trim() || git(cwd, ["log", "-1", "--format=%s%n%n%b"]);
   const reviewer = resolveReviewer(options.reviewer);
   if (!reviewer) {
@@ -381,12 +581,20 @@ export async function reviewCommand(options: {
     );
     return 3;
   }
-  const diff = git(cwd, ["diff", `${base}..HEAD`]);
+  const diff = git(cwd, [...DIFF_ARGS, `${base}..HEAD`, "--", ...filters]);
+  // Match section positions to the same ordered --name-only list; do not parse quoted paths.
+  const starts = [...diff.matchAll(/^diff --git /gm)].map((m) => m.index!);
+  const coveredFiles = files.filter(
+    (_, i) => starts.length === files.length && (starts[i + 1] ?? diff.length) <= maxDiffChars
+  );
+  const unreviewedFiles = files.filter((f) => !coveredFiles.includes(f));
+  const hashes = fileDiffHashes(cwd, base, coveredFiles);
   const brief = buildReviewBrief({
     task,
     base,
     commit: state.commit,
-    stat: git(cwd, ["diff", "--stat", `${base}..HEAD`]),
+    stat: git(cwd, ["diff", "--stat", `${base}..HEAD`, "--", ...filters]),
+    maxDiffChars,
     diff,
     checks: readCheckReceipts(cwd).filter((check) => check.tree === state.tree && !check.dirty),
     memories: options.memories,
@@ -405,23 +613,49 @@ export async function reviewCommand(options: {
     tree: state.tree,
     dirty: state.dirty,
     base,
+    baseRef,
+    coveredFiles,
+    fileDiffHashes: hashes,
+    truncated: diff.length > maxDiffChars,
+    unreviewedFiles,
+    ...(diff.length > maxDiffChars
+      ? { advice: "Use --files to review the remaining files in full." }
+      : {}),
     reviewer: reviewer.label,
     readOnlyEnforced: reviewer.readOnly,
     briefSha256: createHash("sha256").update(brief).digest("hex"),
     diffChars: diff.length,
-    reviewedChars: Math.min(diff.length, MAX_DIFF_CHARS),
+    reviewedChars: Math.min(diff.length, maxDiffChars),
     verdict: parsed?.verdict ?? "unreadable",
     findings: parsed?.findings ?? [],
     createdAt: new Date().toISOString(),
   };
-  const file = writeReceipt(cwd, "review", state.tree, receipt);
+  const range = createHash("sha256")
+    .update(
+      JSON.stringify([base, [...(options.files ?? [])].sort(), [...(options.exclude ?? [])].sort()])
+    )
+    .digest("hex")
+    .slice(0, 16);
+  const file = writeReceipt(cwd, "review", `${state.tree}-${range}`, receipt);
   if (options.json) {
     console.log(
       JSON.stringify({ ...receipt, receipt: file, ...(failure ? { error: failure } : {}) }, null, 2)
     );
   } else {
+    console.log(`base: ${base.slice(0, 12)} (${baseRef})`);
+    const counts = SEVERITIES.map((severity) => {
+      const count = receipt.findings.filter((f) => f.severity === severity).length;
+      return count ? `${count} ${severity}` : "";
+    })
+      .filter(Boolean)
+      .join(", ");
+    const label = receipt.truncated
+      ? `partial (diff cut at ${maxDiffChars} of ${diff.length} characters)`
+      : receipt.verdict === "pass" && counts
+        ? `pass with findings (${counts})`
+        : receipt.verdict;
     console.log(
-      `review: ${receipt.verdict}; reviewer ${reviewer.label}; commit ${state.commit.slice(0, 12)}${state.dirty ? " (uncommitted changes not reviewed)" : ""}`
+      `review: ${label}; reviewer ${reviewer.label}; commit ${state.commit.slice(0, 12)}${state.dirty ? " (uncommitted changes not reviewed)" : ""}`
     );
     for (const finding of receipt.findings)
       console.log(
@@ -431,7 +665,7 @@ export async function reviewCommand(options: {
     else if (!parsed) console.log("The reviewer's answer held no usable findings object.");
     if (receipt.reviewedChars < receipt.diffChars)
       console.log(
-        `Only the first ${receipt.reviewedChars} of ${receipt.diffChars} characters of the diff were reviewed: narrow the range with --base.`
+        `Only the first ${receipt.reviewedChars} of ${receipt.diffChars} characters of the diff were reviewed; files not seen in full: ${unreviewedFiles.join(", ")}. Use --files to review them in full.`
       );
     console.log(`Receipt: ${file}`);
   }
@@ -450,13 +684,19 @@ export function recordCheckCommand(options: {
   const receipt: CheckReceipt = {
     schema: CHECK_RECEIPT_SCHEMA,
     name: options.name,
+    commit: state.commit,
     ok: options.ok,
     tree: state.tree,
     dirty: state.dirty,
     at: new Date().toISOString(),
     ...(options.detail ? { detail: options.detail.slice(0, 300) } : {}),
   };
-  const file = writeReceipt(cwd, "checks", `${options.name}-${state.tree.slice(0, 12)}`, receipt);
+  const file = writeReceipt(
+    cwd,
+    "checks",
+    `${options.name.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 40)}-${createHash("sha256").update(options.name).digest("hex").slice(0, 16)}-${state.tree.slice(0, 12)}`,
+    receipt
+  );
   console.log(
     options.json
       ? JSON.stringify({ ...receipt, receipt: file }, null, 2)
@@ -465,22 +705,85 @@ export function recordCheckCommand(options: {
   return 0;
 }
 
+function repositoryVerdict(cwd: string): CommitVerdict {
+  const state = gitState(cwd, { untracked: true });
+  const selectedBase = defaultBase(cwd);
+  const files = changedFiles(cwd, selectedBase.base);
+  return computeVerdict({
+    ...selectedBase,
+    commit: state.commit,
+    changedFiles: files,
+    fileDiffHashes: fileDiffHashes(cwd, selectedBase.base, files),
+    dirtyFiles: withoutLocalStateStatusLines(
+      git(cwd, ["status", "--porcelain", ...LOCAL_STATE_STATUS_PATHSPEC])
+        .split("\n")
+        .filter(Boolean)
+    ),
+    tree: state.tree,
+    dirty: state.dirty,
+    checks: readCheckReceipts(cwd),
+    reviews: readReviewReceipts(cwd),
+  });
+}
+
+/** Local advisory only; no reviewer or check is run. */
+export function staleReceiptStatus(
+  cwd: string = process.cwd()
+): { message: string; tree: string; carriedFiles: number; totalFiles: number } | undefined {
+  const reviews = readReviewReceipts(cwd),
+    checks = readCheckReceipts(cwd);
+  if (!reviews.length && !checks.length) return undefined;
+  const verdict = repositoryVerdict(cwd);
+  const dirty = gitState(cwd, { untracked: true }).dirty;
+  const staleReviews = reviews.filter(
+    (r) => r.tree !== verdict.tree || r.dirty || r.base !== verdict.base
+  );
+  const staleChecks = checks.filter((c) => c.tree !== verdict.tree || c.dirty);
+  if (!staleReviews.length && !staleChecks.length && !verdict.unreviewedFiles.length && !dirty)
+    return undefined;
+  const old = [...staleReviews, ...staleChecks];
+  const identities = [
+    ...new Set(
+      old.map(
+        (r) => `tree ${r.tree.slice(0, 8)}${r.commit ? ` (commit ${r.commit.slice(0, 8)})` : ""}`
+      )
+    ),
+  ];
+  const origins =
+    identities.slice(0, 3).join(", ") +
+    (identities.length > 3 ? ` and ${identities.length - 3} other identities` : "");
+  const carried = verdict.coverage.filter((c) => c.status === "carried").length;
+  return {
+    tree: verdict.tree,
+    carriedFiles: carried,
+    totalFiles: verdict.coverage.length,
+    message: `Receipts: ${staleReviews.length} review(s) and ${staleChecks.length} check(s) stale${identities.length ? ` for ${origins}` : " or incomplete"}; current tree ${verdict.tree.slice(0, 8)}.${dirty ? " Uncommitted changes: commit receipts do not cover the working files." : ""} ${staleChecks.length ? "Run the checks again; " : ""}review coverage carried over for ${carried} of ${verdict.coverage.length} files.${verdict.unreviewedFiles.length ? " Run snipara-companion review --files for uncovered files." : ""}`,
+  };
+}
+
 export function verdictCommand(options: {
   require?: string;
   json?: boolean;
   cwd?: string;
 }): number {
   const cwd = options.cwd ?? process.cwd();
-  const state = gitState(cwd);
-  const verdict = computeVerdict({
-    tree: state.tree,
-    dirty: state.dirty,
-    checks: readCheckReceipts(cwd),
-    review: readReviewReceipt(cwd, state.tree),
-  });
+  const state = gitState(cwd, { untracked: true });
+  const verdict = repositoryVerdict(cwd);
   if (options.json) console.log(JSON.stringify({ commit: state.commit, ...verdict }, null, 2));
   else {
     console.log(`verdict: ${verdict.state.replace("_", " ")}; commit ${state.commit.slice(0, 12)}`);
+    console.log(
+      `base: ${verdict.base?.slice(0, 12)} (${verdict.baseRef}); coverage: ${verdict.coveredFiles.length}/${verdict.coveredFiles.length + verdict.unreviewedFiles.length} files`
+    );
+    console.log("Only blocker findings block verified; major and minor findings do not.");
+    for (const item of verdict.coverage)
+      console.log(
+        `${item.file}: ${item.status === "current" ? "covered on this tree" : item.status === "uncovered" ? "not covered" : `carried over because the file change is unchanged; ${item.receipts.map((r) => `${r.receipt ?? "receipt"} (commit ${r.commit}, ${r.createdAt})`).join(", ")}`}`
+      );
+    for (const finding of verdict.findings)
+      console.log(
+        `${finding.severity}: ${finding.file ? `${finding.file} — ` : ""}${finding.summary}`
+      );
     for (const line of verdict.has) console.log(`+ ${line}`);
     for (const line of verdict.missing) console.log(`- ${line}`);
   }

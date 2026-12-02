@@ -21,7 +21,7 @@ const memory = {
   memory_id: "mem-route",
   type: "decision",
   content: "Keep project scope explicit.",
-  sources: [{ path: "docs/scope.md", line_start: 12 }],
+  sources: [{ path: "src/scope.md", line_start: 12 }],
 };
 const context = { sections: [{ file: "docs/query.md", lines: [10, 18], title: "Query scope" }] };
 const node = (file, name) => ({ file_path: file, qualified_name: name, symbol_key: name });
@@ -71,7 +71,7 @@ test("assembles all five sections from concurrent stubbed client lookups", async
       recallMemories: async (query, options) => {
         assert.equal(query, "Fix query routing");
         assert.equal(options.limit, 3);
-        assert.equal(options.task, "Fix query routing");
+        assert.equal(options.task, "Fix query routing; Preserve the query scope; src/query.ts");
         started.push("memories");
         return { memories: [memory] };
       },
@@ -100,7 +100,7 @@ test("assembles all five sections from concurrent stubbed client lookups", async
   assert.doesNotMatch(brief.text, /Me:/);
   assert.match(brief.text, /Claude:/);
   assert.match(brief.text, /mem-route \[decision\]/);
-  assert.match(brief.text, /docs\/scope.md:12/);
+  assert.match(brief.text, /src\/scope.md:12/);
   assert.match(brief.text, /docs\/query.md:10-18 — Query scope/);
   assert.equal(briefLookups.risks, risks);
 });
@@ -243,7 +243,12 @@ test("real recall client records served ids for phase outcomes without network",
     process.chdir(dir);
     const client = createClient();
     // Stub the transport, retaining recall normalization and the existing outcome recorder.
-    client.mcpCall = async () => ({ memories: [memory] });
+    client.mcpCall = async (name, args) => {
+      assert.equal(name, "snipara_recall");
+      assert.equal(args.query, phase.title);
+      assert.equal(args.task, "Fix query routing; Preserve the query scope; src/query.ts");
+      return { memories: [memory] };
+    };
     await buildPhaseBrief(phase, {
       client: {
         recallMemories: client.recallMemories.bind(client),
@@ -375,4 +380,105 @@ test("plan advice is printed once per kind in a repository", () => {
     { id: "big", files: ["x"], tasks: Array.from({ length: 8 }, () => ({ title: "t" })) },
   ]);
   assert.deepEqual(unseenPlanAdvice(split, seenFile), split);
+});
+
+test("phase recall task is bounded and includes at most ten file paths", async () => {
+  const files = Array.from({ length: 12 }, (_, i) => `src/file${i}.ts`);
+  let task;
+  const client = {
+    codeImpact: async () => ({}),
+    getCollaborationState: async () => ({ sessions: [], leases: [] }),
+    queryContext: async () => ({ sections: [] }),
+    recallMemories: async (query, options) => {
+      assert.equal(query, phase.title);
+      task = options.task;
+      return { memories: [] };
+    },
+  };
+  await buildPhaseBrief({ ...phase, files, tasks: [] }, { client });
+  assert.equal(task, [phase.title, ...files.slice(0, 10)].join("; "));
+  await buildPhaseBrief(
+    { ...phase, tasks: [{ id: "long", title: "Task ".repeat(150) }] },
+    { client }
+  );
+  assert.equal(task.length, 512);
+});
+
+test("phase brief filters unrelated source paths but keeps unscoped memories and two parent levels", async () => {
+  const scopedPhase = { ...phase, files: ["src/api/routes/query.ts"], tasks: [] };
+  const rows = [
+    { ...memory, memory_id: "unrelated", sources: [{ path: "deploy/ovh/storage.md" }] },
+    { ...memory, memory_id: "unscoped", sources: undefined },
+    { ...memory, memory_id: "same-file", sources: [{ path: "./src/api/routes/query.ts" }] },
+    { ...memory, memory_id: "sibling", sources: [{ path: "src/api/routes/settings.ts" }] },
+    { ...memory, memory_id: "parent", sources: [{ path: "src/api/services/query.ts" }] },
+    { ...memory, memory_id: "too-far", sources: [{ path: "src/ui/page.ts" }] },
+    { ...memory, memory_id: "prefix", sources: [{ path: "src/api-other/file.ts" }] },
+    { ...memory, memory_id: "commit-only", sources: [{ commit: "a".repeat(40) }] },
+  ];
+  const client = {
+    codeImpact: async () => ({}),
+    getCollaborationState: async () => ({ sessions: [], leases: [] }),
+    queryContext: async () => ({ sections: [] }),
+    recallMemories: async () => ({ memories: rows }),
+  };
+  const result = await buildPhaseBrief(scopedPhase, { client });
+  assert.deepEqual(
+    result.briefLookups.memories.memories.map((row) => row.memory_id),
+    ["unscoped", "same-file", "sibling", "parent", "commit-only"]
+  );
+  assert.match(result.brief.text, /Skipped: 3 memories \(unrelated paths\)/);
+  assert.doesNotMatch(result.brief.text, /unrelated \[decision\]/);
+  const noFiles = await buildPhaseBrief({ ...phase, files: [], tasks: [] }, { client });
+  assert.equal(noFiles.briefLookups.memories.memories.length, rows.length);
+  const rootFile = await buildPhaseBrief(
+    { ...phase, files: ["package.json"], tasks: [] },
+    { client }
+  );
+  assert.deepEqual(
+    rootFile.briefLookups.memories.memories.map((row) => row.memory_id),
+    ["unscoped", "commit-only"]
+  );
+});
+
+test("memories left out as unrelated are not recorded as served to the phase", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "phase-brief-served-"));
+  const previous = process.cwd();
+  const servedFile = path.join(dir, ".snipara", "workflow", "served-memories.json");
+  fs.mkdirSync(path.dirname(servedFile), { recursive: true });
+  fs.writeFileSync(
+    path.join(dir, ".snipara", "workflow", "current.json"),
+    JSON.stringify({ workflowId: "wf_served", currentPhaseId: "p1" })
+  );
+  // "shown-earlier" was served by another recall in this phase before the brief.
+  fs.writeFileSync(
+    servedFile,
+    JSON.stringify({ version: 1, workflowId: "wf_served", phases: { p1: ["shown-earlier"] } })
+  );
+  const rows = [
+    { ...memory, memory_id: "kept", sources: [{ path: "src/api/routes/query.ts" }] },
+    { ...memory, memory_id: "dropped", sources: [{ path: "deploy/ovh/storage.md" }] },
+    { ...memory, memory_id: "shown-earlier", sources: [{ path: "deploy/ovh/other.md" }] },
+  ];
+  const client = {
+    codeImpact: async () => ({}),
+    getCollaborationState: async () => ({ sessions: [], leases: [] }),
+    queryContext: async () => ({ sections: [] }),
+    // The real client records every recalled id before the brief filters them.
+    recallMemories: async () => {
+      const data = JSON.parse(fs.readFileSync(servedFile, "utf8"));
+      data.phases.p1 = [...new Set([...data.phases.p1, ...rows.map((row) => row.memory_id)])];
+      fs.writeFileSync(servedFile, JSON.stringify(data));
+      return { memories: rows };
+    },
+  };
+  try {
+    process.chdir(dir);
+    await buildPhaseBrief({ ...phase, files: ["src/api/routes/query.ts"], tasks: [] }, { client });
+    const served = JSON.parse(fs.readFileSync(servedFile, "utf8")).phases.p1;
+    assert.deepEqual([...served].sort(), ["kept", "shown-earlier"]);
+  } finally {
+    process.chdir(previous);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

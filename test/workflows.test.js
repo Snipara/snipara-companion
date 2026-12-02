@@ -28,6 +28,7 @@ const {
   normalizeGuardTag,
   normalizeWorkflowPlanInput,
   packContext,
+  phasePlanAdvice,
   PRODUCER_LOOP_ARTIFACT_VERSION,
   PRODUCER_LOOP_REPORT_VERSION,
   PRODUCER_LOOP_RELATIVE_DIR,
@@ -328,6 +329,9 @@ function writeWorkflowPreload(dir) {
       "  if (pathname.includes('/collaboration/leases/') && init.method === 'PATCH') {",
       "    const leaseId = pathname.split('/').pop();",
       "    return { ok: true, status: 200, statusText: 'OK', json: async () => ({ success: true, data: { project, lease: { id: leaseId, resourceKind: 'FILE', resourceId: 'packages/cli/src/index.ts', mode: 'ADVISORY', status: 'RELEASED', claimedByActorId: 'agent_1', claimedByActorType: 'AGENT' } } }) };",
+      "  }",
+      "  if (pathname.endsWith('/team-sync/changes') && process.env.SNIPARA_TEST_RESUME_ACTIONS) {",
+      "    return { ok: true, status: 200, statusText: 'OK', json: async () => ({ success: true, data: { project, whatChanged: { recommendedActions: JSON.parse(process.env.SNIPARA_TEST_RESUME_ACTIONS), nextActions: JSON.parse(process.env.SNIPARA_TEST_RESUME_ACTIONS).map(label => ({ label })), continuity: { nextActions: JSON.parse(process.env.SNIPARA_TEST_RESUME_ACTIONS).map(label => ({ label })) }, changes: [] } } }) };",
       "  }",
       "  if (pathname.endsWith('/team-sync/work-briefs') && init.method === 'POST') {",
       "    return { ok: true, status: 201, statusText: 'Created', json: async () => ({ success: true, data: { project, brief: { id: 'brief_1', task: body.task || 'workflow', generatedAt: '2026-06-09T12:00:00.000Z', evidenceLevel: 'hosted', activeCollisions: [], staleAssumptions: [], failedJobs: [], recommendedActions: ['Continue workflow'] }, whatChanged: { generatedAt: '2026-06-09T12:00:00.000Z', changes: [], decisions: [], nextActions: [], recommendedActions: ['Continue workflow'], summary: { changeCount: 0, decisionChanges: 0, staleAssumptions: 0, failedJobs: 0, overlapClusters: 0 } } } }) };",
@@ -5766,3 +5770,208 @@ test("config --json reports the configuration without the key and exits 0", () =
   assert.equal(payload.apiKeySet, true);
   assert.equal(typeof payload.configPath, "string");
 });
+
+test("resume and phase-start flag stale receipts in text, compact JSON and detail JSON", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-stale-receipts-"));
+  try {
+    writeWorkflowState(dir);
+    runGit(dir, ["init", "-q", "-b", "main"]);
+    runGit(dir, ["config", "user.name", "Fixture"]);
+    runGit(dir, ["config", "user.email", "fixture@example.com"]);
+    fs.writeFileSync(path.join(dir, ".gitignore"), ".snipara/\n");
+    fs.writeFileSync(path.join(dir, "a.txt"), "base\n");
+    runGit(dir, ["add", "."]);
+    runGit(dir, ["commit", "-qm", "base"]);
+    runGit(dir, ["checkout", "-qb", "feature"]);
+    fs.appendFileSync(path.join(dir, "a.txt"), "feature\n");
+    runGit(dir, ["commit", "-qam", "feature"]);
+    const run = (args) =>
+      runCli(args, {
+        cwd: dir,
+        env: { SNIPARA_LOCAL_ONLY: "1", SNIPARA_COMPANION_SKIP_NPM_VERSION_CHECK: "1" },
+      });
+    const noReceipts = run(["workflow", "resume", "--json"]);
+    assert.equal(JSON.parse(noReceipts.stdout).receiptStatus, undefined);
+    const reviewed = run([
+      "review",
+      "--no-memory",
+      "--reviewer",
+      `cat >/dev/null; echo '{"findings":[]}'`,
+      "--json",
+    ]);
+    assert.equal(reviewed.status, 0, reviewed.stderr || reviewed.stdout);
+    const old = JSON.parse(reviewed.stdout);
+    const recorded = run(["verdict", "record-check", "--name", "unit", "--json"]);
+    assert.equal(recorded.status, 0, recorded.stderr || recorded.stdout);
+    assert.doesNotMatch(run(["workflow", "resume"]).stdout, /Receipts:/);
+    assert.equal(
+      JSON.parse(run(["workflow", "phase-start", "verify", "--no-brief", "--json"]).stdout)
+        .receiptStatus,
+      undefined
+    );
+    // An unrelated committed file changes the tree, but leaves the branch's a.txt diff identical.
+    fs.writeFileSync(path.join(dir, "b.txt"), "new\n");
+    runGit(dir, ["add", "b.txt"]);
+    runGit(dir, ["commit", "-qm", "new file"]);
+    for (const command of [
+      ["workflow", "resume"],
+      ["workflow", "phase-start", "verify", "--no-brief"],
+    ]) {
+      for (const flags of [[], ["--json"], ["--json", "--detail"]]) {
+        const result = run([...command, ...flags]);
+        assert.match(result.stdout, /Receipts:/, result.stderr);
+        assert.match(result.stdout, new RegExp(old.tree.slice(0, 8)));
+        assert.match(result.stdout, /Run the checks again/);
+        assert.match(result.stdout, /carried over for 1 of 2 files/);
+        if (flags.includes("--json")) {
+          const status = JSON.parse(result.stdout).receiptStatus;
+          assert.equal(status.carriedFiles, 1);
+          assert.equal(status.tree, runGit(dir, ["rev-parse", "HEAD^{tree}"]));
+        }
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resume drops hosted review-pack advice with no CLI command and keeps actionable recommendations", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "workflow-resume-advice-"));
+  try {
+    writeWorkflowState(dir);
+    const preloadPath = writeWorkflowPreload(dir);
+    const vague =
+      "Confirm the requested branch has recent review packs before relying on this surface.";
+    for (const flags of [["--json"], ["--detail", "--json"], ["--detail"]]) {
+      const result = runCli(["workflow", "resume", ...flags], {
+        cwd: dir,
+        nodeArgs: ["--require", preloadPath],
+        env: {
+          SNIPARA_API_KEY: ["fixture", "credential"].join("-"),
+          SNIPARA_PROJECT_ID: "snipara",
+          SNIPARA_API_URL: "https://api.snipara.com",
+          SNIPARA_TEST_RESUME_ACTIONS: JSON.stringify([vague, "Run snipara-companion verdict"]),
+        },
+      });
+      assert.doesNotMatch(result.stdout, /Confirm the requested branch/);
+      assert.match(result.stdout, /Run snipara-companion verdict/, result.stderr);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("workflow commit commands reject free-text outcomes and list allowed values", () => {
+  for (const command of [
+    ["workflow", "phase-commit", "verify"],
+    ["workflow", "task-commit", "verify", "check"],
+    ["workflow", "final-commit"],
+    ["task-commit"],
+    ["final-commit"],
+  ]) {
+    const result = runCli([...command, "-s", "A summary", "-o", "A sentence about the result"], {
+      usage: false,
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Allowed choices are completed, partial, blocked, abandoned/);
+  }
+});
+
+test("workflow start help and missing-files advice show phase and task files JSON", () => {
+  const help = runCli(["workflow", "start", "--help"]);
+  assert.equal(help.status, 0, help.stderr);
+  const examples = [help.stdout, phasePlanAdvice([{ id: "build" }])[0]];
+  for (const text of examples) {
+    const example = JSON.parse(text.slice(text.indexOf("{")).trim());
+    assert.deepEqual(example.phases[0].files, ["src/app.ts"]);
+    assert.deepEqual(example.phases[0].tasks[0].files, ["src/app.ts"]);
+  }
+});
+
+for (const command of ["phase-commit", "final-commit", "standalone-final-commit"]) {
+  test(`${command} defaults its summary from the managed plan`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-default-summary-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    writeWorkflowState(dir, { completed: command !== "phase-commit" });
+    const args = command === "standalone-final-commit" ? ["final-commit"] : ["workflow", command];
+    const result = runCli([...args, ...(command === "phase-commit" ? ["verify"] : []), "--json"], {
+      cwd: dir,
+      nodeArgs: ["-r", writeWorkflowPreload(dir)],
+      env: {
+        SNIPARA_API_KEY: ["test", "key"].join("-"),
+        SNIPARA_PROJECT_ID: "project_1",
+        SNIPARA_API_URL: "https://api.example.test",
+      },
+    });
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const state = JSON.parse(
+      fs.readFileSync(path.join(dir, ".snipara/workflow/current.json"), "utf8")
+    );
+    assert.equal(
+      command === "phase-commit" ? state.phases[1].summary : state.lastCommit.summary,
+      command === "phase-commit"
+        ? "Verify commands: completed"
+        : "Ship companion continuity commands: completed"
+    );
+  });
+}
+
+for (const command of ["phase-commit", "task-commit"]) {
+  test(`blocked ${command} prints the exact task-retry command`, (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-blocked-retry-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(dir, "package.json"), "{}");
+    writeWorkflowState(dir);
+    const statePath = path.join(dir, ".snipara/workflow/current.json");
+    const state = JSON.parse(fs.readFileSync(statePath, "utf8"));
+    state.phases[1].tasks = [
+      {
+        id: "check",
+        title: "Check",
+        query: "Check",
+        status: "in_progress",
+        attempt: 1,
+        maxAttempts: 3,
+      },
+    ];
+    fs.writeFileSync(statePath, JSON.stringify(state));
+    const result = runCli(
+      [
+        "workflow",
+        command,
+        "verify",
+        ...(command === "task-commit" ? ["check", "-s", "Needs repair"] : []),
+        "-o",
+        "blocked",
+      ],
+      {
+        cwd: dir,
+        nodeArgs: ["-r", writeWorkflowPreload(dir)],
+        env: {
+          SNIPARA_API_KEY: ["test", "key"].join("-"),
+          SNIPARA_PROJECT_ID: "project_1",
+          SNIPARA_API_URL: "https://api.example.test",
+        },
+      }
+    );
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.ok(
+      result.stdout.includes(
+        'snipara-companion workflow task-retry verify check -r "<what should change>"'
+      ),
+      result.stdout
+    );
+    if (command === "phase-commit") {
+      assert.equal(
+        JSON.parse(fs.readFileSync(statePath, "utf8")).phases[1].summary,
+        "Verify commands: blocked"
+      );
+    }
+    const retry = runCli(
+      ["workflow", "task-retry", "verify", "check", "-r", "Repair the check", "--json"],
+      { cwd: dir }
+    );
+    assert.equal(retry.status, 0, retry.stderr || retry.stdout);
+  });
+}

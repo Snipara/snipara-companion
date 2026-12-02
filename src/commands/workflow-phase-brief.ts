@@ -10,7 +10,7 @@ import type {
 import type { ManagedWorkflowPhase } from "./workflows";
 import type { CollaborationLocalState } from "./collaboration";
 import { teamSyncFilesOverlap } from "./team-sync";
-import { briefSummary } from "../runtime/memory-sources";
+import { activeServedIds, briefSummary, forgetServedMemoryIds } from "../runtime/memory-sources";
 
 const labels = {
   tasks: "Tasks",
@@ -69,7 +69,9 @@ export function phasePlanAdvice(
   if (
     !phases.some((phase) => phase.files?.length || phase.tasks?.some((task) => task.files?.length))
   )
-    advice.unshift("Add files to phases or tasks so Risks and Other sessions can be computed.");
+    advice.unshift(
+      'Add files to phases or tasks so Risks and Other sessions can be computed. Example: {"phases":[{"id":"build","files":["src/app.ts"],"tasks":[{"id":"edit","files":["src/app.ts"]}]}]}'
+    );
   return advice.map((value) => line(value, 240));
 }
 
@@ -285,11 +287,16 @@ export async function buildPhaseBrief(
   const raw: Partial<Lookups> = {};
   const skipped: string[] = [];
   const client = process.env.SNIPARA_LOCAL_ONLY === "1" ? undefined : options.client;
+  // Ids served earlier in this phase stay served even if this brief leaves the same memory out.
+  const servedBefore = new Set(client ? activeServedIds() : []);
   if (client) {
     const files = phaseBriefFiles(phase);
     // The phase title alone: on production (2026-11-12) the title joined with every task sentence made the
     // judge abstain for both memories and context, while the title returned usable results.
     const query = phase.title;
+    const task = [query, ...(phase.tasks ?? []).map((task) => task.title), ...files.slice(0, 10)]
+      .join("; ")
+      .slice(0, 512);
     const calls = {
       ...(files.length
         ? {
@@ -298,7 +305,7 @@ export async function buildPhaseBrief(
             sessions: () => client.getCollaborationState(),
           }
         : {}),
-      memories: () => client.recallMemories(query, { limit: 3, task: query }),
+      memories: () => client.recallMemories(query, { limit: 3, task }),
       // Sections, not references: the brief prints the passages themselves.
       context: () =>
         client.queryContext(query, 600, {
@@ -339,6 +346,47 @@ export async function buildPhaseBrief(
         }
       })
     );
+  }
+  const files = phaseBriefFiles(phase);
+  if (files.length && raw.memories) {
+    // Recall exposes source pointers, not a separate files/provenance field. Ignore repository
+    // root as a shared parent: it would make every path in the project relevant.
+    const normalize = (file: string) => path.posix.normalize(file.replace(/\\/g, "/"));
+    const parents = files.flatMap((file) => {
+      const normalized = normalize(file);
+      const parent = path.posix.dirname(normalized);
+      return [normalized, parent, path.posix.dirname(parent)].filter(
+        (part) => part !== "." && part !== "/"
+      );
+    });
+    const memories = raw.memories.memories.filter((memory) => {
+      const paths = (memory.sources ?? []).flatMap((source) => (source.path ? [source.path] : []));
+      return (
+        !paths.length ||
+        paths.some((file) => {
+          const normalized = normalize(file);
+          return parents.some(
+            (parent) => normalized === parent || normalized.startsWith(`${parent}/`)
+          );
+        })
+      );
+    });
+    const omitted = raw.memories.memories.length - memories.length;
+    if (omitted) {
+      skipped.push(`${omitted} memories (unrelated paths)`);
+      // The client recorded every recalled id as served; feedback must cover only what the phase saw.
+      forgetServedMemoryIds(
+        raw.memories.memories
+          .filter((memory) => !memories.includes(memory))
+          .map(
+            (memory) =>
+              (memory as { memory_id?: unknown; id?: unknown }).memory_id ??
+              (memory as { id?: unknown }).id
+          )
+          .filter((id) => typeof id === "string" && !servedBefore.has(id))
+      );
+    }
+    raw.memories = { ...raw.memories, memories };
   }
   return {
     brief: assemblePhaseBrief(phase, raw, options.local, skipped.sort()),

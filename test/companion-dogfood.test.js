@@ -190,13 +190,13 @@ test("FULL phase commit stops before completing a phase when measured efficiency
 test("FULL phase commit records a long-session checkpoint; the next phase-start is the stop", (t) => {
   const cwd = fixture(t);
   fullWorkflow(cwd);
-  // A long host session: every response re-reads its cached context, the workflow itself is small.
+  // Cached reads still stop the next phase when weighted input exceeds the FULL limit.
   writeCodexUsage(cwd, "long-thread", {
-    input_tokens: 2500000,
-    cached_input_tokens: 2499000,
+    input_tokens: 25000000,
+    cached_input_tokens: 24999000,
     output_tokens: 10,
     reasoning_output_tokens: 0,
-    total_tokens: 2500010,
+    total_tokens: 25000010,
   });
   const thread = { CODEX_THREAD_ID: "long-thread" };
   const result = run(
@@ -207,7 +207,7 @@ test("FULL phase commit records a long-session checkpoint; the next phase-start 
   assert.equal(json(result).status, "completed");
   assert.match(
     result.stderr,
-    /Workflow efficiency stop condition: maxInputTokens exceeded; input=2500000 \(cached=2499000\), responses=1\./
+    /Workflow efficiency stop condition: maxInputTokens exceeded; input=25000000 \(cached=24999000, weighted=2500900\), responses=1\./
   );
   assert.match(result.stderr, /continue in a fresh thread/);
   // The same thread may not open the next phase on its own.
@@ -216,7 +216,7 @@ test("FULL phase commit records a long-session checkpoint; the next phase-start 
   assert.notEqual(refused.status, 0);
   assert.match(
     refused.stderr,
-    /Workflow efficiency stopped: maxInputTokens exceeded; input=2500000/
+    /Workflow efficiency stopped: maxInputTokens exceeded; input=25000000/
   );
   assert.match(refused.stderr, /--accept-efficiency-excess/);
   assert.equal(refused.stdout, "");
@@ -231,11 +231,11 @@ test("the deferred efficiency stop also covers task-start and a partial measurem
   const cwd = fixture(t);
   fullWorkflow(cwd);
   writeCodexUsage(cwd, "long-thread", {
-    input_tokens: 2500000,
-    cached_input_tokens: 2499000,
+    input_tokens: 25000000,
+    cached_input_tokens: 24999000,
     output_tokens: 10,
     reasoning_output_tokens: 0,
-    total_tokens: 2500010,
+    total_tokens: 25000010,
   });
   const thread = { CODEX_THREAD_ID: "long-thread" };
   json(run(cwd, ["workflow", "phase-commit", "edit", "--summary", "Done", "--json"], thread));
@@ -243,7 +243,7 @@ test("the deferred efficiency stop also covers task-start and a partial measurem
   fs.appendFileSync(path.join(cwd, ".codex", "sessions", "usage.jsonl"), '{"type":"token_');
   const report = json(run(cwd, ["workflow", "efficiency", "--profile", "full", "--json"], thread));
   assert.equal(report.coverage.status, "partial");
-  const stopped = /Workflow efficiency stopped: maxInputTokens exceeded; input=2500000/;
+  const stopped = /Workflow efficiency stopped: maxInputTokens exceeded; input=25000000/;
   const phase = run(cwd, ["workflow", "phase-start", "verify", "--no-brief", "--json"], thread);
   assert.notEqual(phase.status, 0);
   assert.match(phase.stderr, stopped);
@@ -329,3 +329,20 @@ exit 0
     }
   }
 );
+
+test("FULL phase-start accepts cached-heavy input below the weighted limit", (t) => {
+  const cwd = fixture(t);
+  fullWorkflow(cwd);
+  writeCodexUsage(cwd, "cached-thread", {
+    input_tokens: 8447237,
+    cached_input_tokens: 8402214,
+    output_tokens: 10,
+    reasoning_output_tokens: 0,
+    total_tokens: 8447247,
+  });
+  const result = run(cwd, ["workflow", "phase-start", "edit", "--no-brief", "--json"], {
+    CODEX_THREAD_ID: "cached-thread",
+  });
+  assert.equal(json(result).status, "in_progress");
+  assert.doesNotMatch(result.stderr, /Workflow efficiency stopped/);
+});

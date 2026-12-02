@@ -47,6 +47,7 @@ export const COMPANION_STATE_GITIGNORE_ENTRIES: readonly string[] = [
   "**/.snipara/activity/",
   "**/.snipara/stuck-guard/",
   "**/.snipara/validation/",
+  "**/.snipara/receipts/",
   "**/.snipara/producer-loop/",
   "**/.snipara/code-overlay/",
   "**/.snipara/code-impact/",

@@ -72,6 +72,7 @@ test("init's .gitignore entries keep Companion state out of git add . at any dep
     added,
     COMPANION_STATE_GITIGNORE_ENTRIES.filter((e) => e !== "/.snipara/companion/")
   );
+  assert.ok(COMPANION_STATE_GITIGNORE_ENTRIES.includes("**/.snipara/receipts/"));
   const written = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
   assert.ok(
     written.startsWith("node_modules/\n/.snipara/companion/\n# Snipara Companion local state\n"),
@@ -89,6 +90,8 @@ test("init's .gitignore entries keep Companion state out of git add . at any dep
     "packages/app/.snipara/activity/session.json",
     "packages/app/.snipara/stuck-guard/a.json",
     ".snipara/validation/run/receipt.json",
+    ".snipara/receipts/review/review.json",
+    "packages/app/.snipara/receipts/checks/check.json",
     ".snipara/producer-loop/a.json",
     ".snipara/code-overlay/latest.json",
     "packages/app/.snipara/code-impact/latest.json",

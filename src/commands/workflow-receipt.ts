@@ -47,12 +47,17 @@ export function printWorkflowReceipt(
   fs.renameSync(temporary, file);
   const extras =
     payload && typeof payload === "object"
-      ? (payload as { brief?: { text: string }; planAdvice?: string[] })
+      ? (payload as {
+          brief?: { text: string };
+          planAdvice?: string[];
+          receiptStatus?: { message: string } | null;
+        })
       : {};
   const receipt = {
     ...buildWorkflowReceipt(state, operation, relative, phaseId),
     ...(counts ? { memory: counts } : {}),
     ...(extras.brief ? { brief: extras.brief } : {}),
+    ...(extras.receiptStatus ? { receiptStatus: extras.receiptStatus } : {}),
     ...(extras.planAdvice ? { planAdvice: extras.planAdvice } : {}),
   };
   // A caller that knows what its counts mean passes its own lines; the generic "key value" list is the fallback.
@@ -70,6 +75,6 @@ export function printWorkflowReceipt(
       ? JSON.stringify(options.detail ? payload : receipt)
       : options.detail
         ? JSON.stringify(payload, null, 2)
-        : `${operation}: ${receipt.status}; workflow ${receipt.workflowId}; next ${receipt.nextPhaseId ?? "none"}${memoryLine}\nDetails: ${relative}${extras.brief?.text ? `\nBrief: ${relative}#brief\n${extras.brief.text}` : ""}`
+        : `${operation}: ${receipt.status}; workflow ${receipt.workflowId}; next ${receipt.nextPhaseId ?? "none"}${memoryLine}${extras.receiptStatus ? `\n${extras.receiptStatus.message}` : ""}\nDetails: ${relative}${extras.brief?.text ? `\nBrief: ${relative}#brief\n${extras.brief.text}` : ""}`
   );
 }

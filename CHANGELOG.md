@@ -2,6 +2,37 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.5
+
+Feedback from the Vutler sessions on 9.4.4 (2026-12-02), workflow and efficiency:
+
+- The `maxInputTokens` efficiency limit counts uncached input plus a tenth of cached input (about what cache reads cost). It used to count every cached token: sessions were stopped at `phase-start` with 8.4 M input of which 99.5 % cached, and a fresh thread after 40 responses. Stop messages and `workflow efficiency` print the raw, cached and weighted figures; `maxUncachedInputTokens` is unchanged.
+- `--outcome` accepts only `completed`, `partial`, `blocked` or `abandoned` on `workflow phase-commit`, `workflow task-commit`, `final-commit` and `task-commit`, and lists them when another value is given. A free sentence used to mark the phase `blocked` without saying so. A blocked task that has attempts left prints the exact `task-retry <phase> <task> -r "..."` command.
+- `-s/--summary` is optional on `phase-commit` (default `<phase title>: <outcome>`) and `final-commit` (default `<workflow goal>: <outcome>`).
+- `workflow start --help` and the "Add files to phases or tasks" advice show the plan JSON with `files` on a phase and a task.
+- `init` also adds `**/.snipara/receipts/` (review and check receipts) to `.gitignore`. They showed as untracked in every session, and one was committed by mistake.
+- `workflow phase-start` gives hosted recall the phase's task titles and files as its `task` (the query stays the phase title, which the judge answers best), and leaves out a served memory whose source paths share no file or parent folder with the phase's files; it says how many it left out, and a memory left out is not counted as served to the phase in its memory feedback. Sessions were served memories about another project's storage or rehearsal.
+- `workflow phase-commit` is faster: it no longer runs the memory guard's recalls, which could not block there (no intent or destructive action is proposed), and it sends the journal checkpoint, the judgment close and the memory feedback at the same time. Sessions saw 14 to 19 s.
+- The weighted input figure is a whole number (cached input divided by 10, rounded up), so the limit and the printed figure agree; an empty `--summary` or goal falls back to the default text.
+
+Review and verdict:
+
+- `review` compares with the merge-base of the remote default branch (`origin/HEAD`, else `origin/main`, `origin/master`, `origin/dev`), never a stale local `main`, and prints the base on its first line. A worktree 143 commits behind reviewed a 2 M-character diff that held other pull requests. When HEAD is already in the default branch it reviews `HEAD^1..HEAD`.
+- `review --files <paths...>` and `--exclude <paths...>` review part of the range; `--max-diff-chars` (default 60 000, at most 400 000) sets the cut. A cut review reads `partial (diff cut at N of M characters)` and lists the files not seen in full, never plain `pass`; `--json` carries `truncated`, `coveredFiles` and `unreviewedFiles`. A pass with open findings reads `pass with findings (1 major, ...)`.
+- One review receipt per tree and range (base plus `--files`/`--exclude`), with the files it covered and a hash of each file's diff. A second review of the same tree no longer replaces the first one and its findings.
+- `verdict` counts coverage file by file against the default base: covered on this tree, carried over from an older review because that file's diff is unchanged, or not covered (`use review --files`). A narrow `--base` no longer makes the whole branch `verified`. The newest review that covers a file decides it, so a fixed file stops carrying an old blocker once it is reviewed again; on an unchanged tree every finding still counts. A blocker that names no file (or a file outside the diff), and a `blockers` verdict with no located finding, stay with a carried review until a newer review covers its files, so merging the default branch cannot clear them. It says that only blocker findings block `verified`.
+- On a tree with uncommitted changes, `verdict` gives one reason and names the modified files, instead of three causes.
+- A Sandbox `validation run` that passes on a clean commit records a check receipt (under `.snipara/validation/companion-checks/`), so it counts in `verdict` without `record-check`.
+- `record-check` names its file with a slug and a hash of the check name; a long name failed with `ENAMETOOLONG`.
+- `workflow phase-start` and `workflow resume` say when review or check receipts are stale for the current tree (for example after merging the default branch), how many files keep their review coverage, and what to run. Only `verdict` said so before.
+
+Collaboration:
+
+- Each git worktree has its own collaboration actor. When the actor comes from the shared config's `sessionId`, Companion adds a hash of the worktree (`<sessionId>:wt-<hash>`); `--actor-id` and `SNIPARA_AGENT_ID` still win. All worktree sessions used to carry the same actor, so the guard ignored each other's leases and answered CLEAR on files two PRs really changed. The first collab command in each worktree (`start`, `claim`, `guard`, `watch` or `release`, and `workflow start` or its release) releases the hosted leases recorded there under the old shared actor, once; a lease whose release fails stays active, and the message gives the `collab release --lease-id` command for it. Heartbeat and release of such a lease use its old owner from any worktree.
+- `collab claim` applies `--actor` and `--branch` on every claim (the branch defaults to the worktree's current branch). They were ignored once a work session existed.
+- Claims are smaller: a symbol is claimed only when its lines overlap the file's changes against the merge base with the remote default branch (or its uncommitted changes), each symbol once in its original case, and no blanket module symbol. Manual claims expire after 4 hours unless `--ttl-seconds` is given (they had no expiry). The claim prints how many files, symbols and surfaces it holds. 17 files used to become 294 resources and 375 leases. An untracked file counts as changed throughout; the changed lines of all files come from one `git diff`.
+- `collab guard` checks the other worktrees of the repository: a file that one of them changes (uncommitted, or committed on a live branch: not yet in the default branch, upstream not deleted, a commit in the last 3 days) is reported as `sibling_worktree_overlap`, naming the worktree and branch. It is a `REVIEW_REQUIRED` warning: it fails the guard only with `--enforce`, and `--ack-review-only` accepts it after a look. It works without a remote default branch (uncommitted files only), skips bare and prunable worktrees, does not depend on Git's message language, and recognizes its own worktree through a symlinked path.
+
 ## 9.4.4
 
 Feedback from the CRM questions sprint (2026-12-02):
