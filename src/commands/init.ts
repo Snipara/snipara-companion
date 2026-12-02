@@ -1358,9 +1358,26 @@ export async function initCommand(options: {
 /**
  * Show current configuration
  */
-export function showConfig(): void {
+export function showConfig(options: { json?: boolean } = {}): void {
   const config = loadConfig();
   const companionConfigPath = getConfigPath();
+  if (options.json) {
+    console.log(
+      JSON.stringify(
+        {
+          configPath: companionConfigPath,
+          apiUrl: config.apiUrl,
+          apiKeySet: Boolean(config.apiKey),
+          projectId: config.projectId ?? null,
+          client: config.client ?? null,
+          sessionId: config.sessionId ?? null,
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
 
   console.log("\n📋 Snipara Configuration\n");
   console.log(`Companion config: ${companionConfigPath}\n`);

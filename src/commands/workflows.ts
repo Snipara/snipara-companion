@@ -108,7 +108,7 @@ import {
 import { buildDecisionApplyReport, type DecisionApplyItem } from "./decision-apply";
 import { workflowEfficiencyCommand, efficiencyFailureReason } from "./workflow-efficiency";
 import { printWorkflowReceipt } from "./workflow-receipt";
-import { buildPhaseBrief, phasePlanAdvice } from "./workflow-phase-brief";
+import { buildPhaseBrief, phasePlanAdvice, unseenPlanAdvice } from "./workflow-phase-brief";
 import {
   briefSummary,
   clearServedIds,
@@ -291,8 +291,17 @@ export type ManagedWorkflowPhaseStatus =
   | "pending"
   | "in_progress"
   | "completed"
+  // Closed with part of the work done or unverified: the workflow moves on, and `phase-start <id>`
+  // reopens it. Unlike "blocked", it does not stop the workflow.
+  | "partial"
   | "blocked"
   | "skipped";
+/** Statuses after which a phase or task no longer holds up the work that depends on it. */
+const CLOSED_WORK_STATUSES: readonly ManagedWorkflowPhaseStatus[] = [
+  "completed",
+  "skipped",
+  "partial",
+];
 export type ManagedWorkflowTaskStatus = ManagedWorkflowPhaseStatus;
 
 type ReindexKind = "doc" | "code";
@@ -661,6 +670,8 @@ export interface ManagedWorkflowTask {
   outcome?: TaskCommitOutcome;
   lastError?: string;
   evidence?: string[];
+  /** The session, branch or PR that did this task when it was recorded with `task-commit --done-by`. */
+  doneBy?: string;
   attemptHistory?: ManagedWorkflowAttemptRecord[];
   contextEnvelope?: ManagedWorkflowTaskContextEnvelope;
   contextRequest?: WorkflowTaskContextRequest;
@@ -2351,6 +2362,7 @@ function normalizeTaskStatus(value: unknown): ManagedWorkflowTaskStatus {
     value === "pending" ||
     value === "in_progress" ||
     value === "completed" ||
+    value === "partial" ||
     value === "blocked" ||
     value === "skipped"
   ) {
@@ -3489,6 +3501,7 @@ function normalizeManagedWorkflowTaskState(
     ...(task.outcome ? { outcome: task.outcome } : {}),
     ...(stringValue(task.lastError) ? { lastError: stringValue(task.lastError) } : {}),
     ...(uniqueStringList(task.evidence) ? { evidence: uniqueStringList(task.evidence) } : {}),
+    ...(stringValue(task.doneBy) ? { doneBy: stringValue(task.doneBy) } : {}),
     ...(Array.isArray(task.attemptHistory) ? { attemptHistory: task.attemptHistory } : {}),
     ...(task.contextEnvelope ? { contextEnvelope: task.contextEnvelope } : {}),
     ...(task.contextRequest
@@ -5569,9 +5582,9 @@ function phaseDependenciesReady(
 ): { ready: boolean; blockedBy: string[] } {
   const blockedBy = (phase.dependsOn ?? []).filter((dependencyId) => {
     const dependency = state.phases.find((candidate) => candidate.id === dependencyId);
-    if (dependency) return !["completed", "skipped"].includes(dependency.status);
+    if (dependency) return !CLOSED_WORK_STATUSES.includes(dependency.status);
     const task = findWorkflowTaskAcrossPhases(state, dependencyId)?.task;
-    return !task || !["completed", "skipped"].includes(task.status);
+    return !task || !CLOSED_WORK_STATUSES.includes(task.status);
   });
   return { ready: blockedBy.length === 0, blockedBy };
 }
@@ -5585,19 +5598,47 @@ function taskDependenciesReady(
   for (const dependencyId of task.dependsOn ?? []) {
     const taskDependency = findWorkflowTaskAcrossPhases(state, dependencyId);
     if (taskDependency) {
-      if (!["completed", "skipped"].includes(taskDependency.task.status)) {
+      if (!CLOSED_WORK_STATUSES.includes(taskDependency.task.status)) {
         blockedBy.push(`${dependencyId} (${taskDependency.task.status})`);
       }
       continue;
     }
     const phaseDependency = state.phases.find((candidate) => candidate.id === dependencyId);
-    if (!phaseDependency || !["completed", "skipped"].includes(phaseDependency.status)) {
+    if (!phaseDependency || !CLOSED_WORK_STATUSES.includes(phaseDependency.status)) {
       blockedBy.push(`${dependencyId} (missing or incomplete phase)`);
     }
   }
   const phaseGate = phaseDependenciesReady(state, phase);
   blockedBy.push(...phaseGate.blockedBy.map((dependencyId) => `${dependencyId} (phase)`));
   return { ready: blockedBy.length === 0, blockedBy };
+}
+
+/**
+ * Puts a phase's partial tasks back to pending so `phase-start <id>` can finish their remaining
+ * work; the partial attempt stays in the task's history. A task that used all its attempts stays
+ * partial (and closed): reopening it would leave a pending task that task-start refuses.
+ */
+function reopenPartialTasks(phase: ManagedWorkflowPhase, now: string): ManagedWorkflowTask[] {
+  const reopened = workflowTasks(phase).filter(
+    (task) => task.status === "partial" && task.attempt < task.maxAttempts
+  );
+  for (const task of reopened) {
+    if (!task.attemptHistory?.some((entry) => entry.attempt === task.attempt)) {
+      task.attemptHistory = [...(task.attemptHistory ?? []), workflowAttemptRecord(task, {}, now)];
+    }
+    task.status = "pending";
+    task.completedAt = undefined;
+    task.outcome = undefined;
+    // The next attempt runs here and needs its own context receipt.
+    task.doneBy = undefined;
+    task.lastError = task.summary ? `Left partial: ${task.summary}` : undefined;
+  }
+  return reopened;
+}
+
+/** A task another session closed (`task-commit --done-by`) has no local context receipt. */
+function closedElsewhere(task: ManagedWorkflowTask): boolean {
+  return Boolean(task.doneBy) && CLOSED_WORK_STATUSES.includes(task.status);
 }
 
 function nextEligibleWorkflowTask(
@@ -6048,6 +6089,9 @@ function phaseStatusFromOutcome(outcome: TaskCommitOutcome): ManagedWorkflowPhas
   }
   if (outcome === "abandoned") {
     return "skipped";
+  }
+  if (outcome === "partial") {
+    return "partial";
   }
   return "blocked";
 }
@@ -11917,7 +11961,10 @@ export async function workflowStartCommand(options: {
   }
   const planAdvice = phasePlanAdvice(authored);
   printWorkflowReceipt(state, "start", { ...state, planAdvice }, options);
-  if (!options.json && !options.detail) planAdvice.forEach((advice) => console.log(advice));
+  if (!options.json && !options.detail) {
+    const seenFile = path.join(process.cwd(), ".snipara", "workflow", "plan-advice-seen.json");
+    unseenPlanAdvice(planAdvice, seenFile).forEach((advice) => console.log(advice));
+  }
 }
 
 export async function workflowJudgmentCommand(options: {
@@ -12808,8 +12855,22 @@ export async function workflowPhaseStartCommand(options: {
   if (workflowTasks(phase).some((task) => task.contextRequest)) {
     const active = workflowTasks(phase).find((task) => task.status === "in_progress");
     if (!active) {
-      const next = nextEligibleWorkflowTask(state, phase);
-      if (!next) throw new Error(`Phase '${phase.id}' has no eligible context task`);
+      let next = nextEligibleWorkflowTask(state, phase);
+      if (!next && reopenPartialTasks(phase, new Date().toISOString()).length > 0) {
+        writeWorkflowState(state);
+        next = nextEligibleWorkflowTask(state, phase);
+      }
+      if (!next) {
+        const exhausted = workflowTasks(phase).filter(
+          (task) => task.status === "partial" && task.attempt >= task.maxAttempts
+        );
+        throw new Error(
+          `Phase '${phase.id}' has no eligible context task` +
+            (exhausted.length > 0
+              ? `; partial task(s) ${exhausted.map((task) => `'${task.id}'`).join(", ")} used all their attempts. Revise the task contract or commit the phase as it stands.`
+              : "")
+        );
+      }
       return workflowTaskStartCommand({
         phaseId: phase.id,
         taskId: next.id,
@@ -12840,6 +12901,7 @@ export async function workflowPhaseStartCommand(options: {
     return;
   }
   const now = new Date().toISOString();
+  if (!nextEligibleWorkflowTask(state, phase)) reopenPartialTasks(phase, now);
   phase.status = "in_progress";
   phase.startedAt = phase.startedAt ?? now;
   state.status = "active";
@@ -13109,10 +13171,18 @@ export async function workflowTaskCommitCommand(options: {
   files?: string[];
   evidence?: string[];
   strict?: boolean;
+  doneBy?: string;
   json?: boolean;
 }): Promise<void> {
   const state = readRequiredWorkflowState();
   const phase = findWorkflowPhase(state, options.phaseId);
+  const doneBy = options.doneBy?.trim();
+  if (options.doneBy !== undefined && !doneBy) {
+    throw new Error("--done-by needs the session, branch or PR that did the work.");
+  }
+  if (doneBy && !options.taskId) {
+    throw new Error("--done-by needs the task id: name the task the other session did.");
+  }
   const inProgress = workflowTasks(phase).filter((task) => task.status === "in_progress");
   const task = options.taskId
     ? findWorkflowTask(phase, options.taskId)
@@ -13128,14 +13198,22 @@ export async function workflowTaskCommitCommand(options: {
         : `Specify a task id when phase '${phase.id}' has zero or multiple in-progress tasks.`
     );
   }
-  if (task.status !== "in_progress") {
+  // Work another session did is recorded without starting the task here (CRM sprint, 2026-12-02:
+  // S-502 and S-503 had to be opened after the fact only to be closed).
+  const recordedElsewhere =
+    Boolean(doneBy) && (task.status === "pending" || task.status === "blocked");
+  if (task.status !== "in_progress" && !recordedElsewhere) {
     throw new Error(
-      `Task '${task.id}' is ${task.status}; only in-progress tasks can be committed.`
+      `Task '${task.id}' is ${task.status}; only in-progress tasks can be committed.` +
+        (task.status === "pending" || task.status === "blocked"
+          ? " For work another session did, pass --done-by <session, branch or PR>."
+          : "")
     );
   }
   const outcome = options.outcome ?? "completed";
   if (
     outcome === "completed" &&
+    !recordedElsewhere &&
     task.contextRequest &&
     !loadedWorkflowTaskContext(state, phase, task)
   )
@@ -13155,7 +13233,7 @@ export async function workflowTaskCommitCommand(options: {
   });
 
   const result = await commitPhaseTaskMemory({
-    summary: `${state.goal}\nPhase ${phase.id}: ${phase.title}\nTask ${task.id}: ${task.title}\n${options.summary}`,
+    summary: `${state.goal}\nPhase ${phase.id}: ${phase.title}\nTask ${task.id}: ${task.title}\n${options.summary}${doneBy ? `\nDone by: ${doneBy}` : ""}`,
     task: `${state.goal} / ${phase.title} / ${task.title}`,
     why: structuredTaskCommitWhy(options),
     category,
@@ -13163,6 +13241,12 @@ export async function workflowTaskCommitCommand(options: {
     files,
   });
   const now = new Date().toISOString();
+  if (recordedElsewhere) {
+    task.doneBy = doneBy;
+    task.attempt = Math.max(task.attempt, 1);
+  } else {
+    task.doneBy = undefined;
+  }
   task.status = phaseStatusFromOutcome(outcome);
   task.completedAt = now;
   task.summary = options.summary;
@@ -13171,7 +13255,7 @@ export async function workflowTaskCommitCommand(options: {
   if (files && files.length > 0) {
     task.files = files;
   }
-  if (outcome === "blocked" || outcome === "partial") {
+  if (outcome === "blocked") {
     task.lastError = options.summary;
     phase.status = "blocked";
     state.status = "blocked";
@@ -13302,15 +13386,19 @@ export async function workflowTaskRetryCommand(options: {
   const state = readRequiredWorkflowState();
   const phase = findWorkflowPhase(state, options.phaseId);
   const task = findWorkflowTask(phase, options.taskId);
-  if (task.status !== "blocked") {
-    throw new Error(`Task '${task.id}' is ${task.status}; only blocked tasks can be retried.`);
+  if (task.status !== "blocked" && task.status !== "partial") {
+    throw new Error(
+      `Task '${task.id}' is ${task.status}; only blocked or partial tasks can be retried.`
+    );
   }
   if (task.attempt >= task.maxAttempts) {
     throw new Error(
       `Task '${task.id}' exhausted ${task.maxAttempts} attempts. Use a recovery task or revise the task contract.`
     );
   }
-  const recoveryId = options.recoveryTaskId ?? task.recoveryTaskId;
+  // A partial task finishes its own remaining work; the declared recovery task is for failures.
+  const recoveryId =
+    options.recoveryTaskId ?? (task.status === "blocked" ? task.recoveryTaskId : undefined);
   const recoveryTask = recoveryId ? findWorkflowTask(phase, recoveryId) : task;
   if (["completed", "skipped"].includes(recoveryTask.status)) {
     throw new Error(`Recovery task '${recoveryTask.id}' is already ${recoveryTask.status}.`);
@@ -13326,6 +13414,8 @@ export async function workflowTaskRetryCommand(options: {
   recoveryTask.status = "pending";
   recoveryTask.completedAt = undefined;
   recoveryTask.outcome = undefined;
+  // The retry runs here and needs its own context receipt.
+  recoveryTask.doneBy = undefined;
   recoveryTask.lastError = options.reason;
   phase.status = "in_progress";
   phase.currentTaskId = recoveryTask.id;
@@ -14414,7 +14504,7 @@ export async function workflowPhaseCommitCommand(options: {
   const outcome = options.outcome ?? "completed";
   if (outcome === "completed") {
     for (const task of workflowTasks(phase).filter(
-      (item) => item.contextRequest && item.status !== "skipped"
+      (item) => item.contextRequest && item.status !== "skipped" && !closedElsewhere(item)
     )) {
       if (task.status === "pending" || !loadedWorkflowTaskContext(state, phase, task))
         throw new Error(`Task '${task.id}' must load its required context before phase completion`);
@@ -14473,7 +14563,7 @@ export async function workflowPhaseCommitCommand(options: {
   phase.summary = options.summary;
   phase.outcome = outcome;
   for (const task of workflowTasks(phase)) {
-    if (task.status === "completed" || task.status === "skipped") {
+    if (CLOSED_WORK_STATUSES.includes(task.status)) {
       continue;
     }
     task.status = phaseStatusFromOutcome(outcome);
@@ -14525,9 +14615,7 @@ export async function workflowPhaseCommitCommand(options: {
 
   const next = nextOpenPhase(state);
   state.currentPhaseId = next?.id;
-  state.status = state.phases.every((candidate) =>
-    ["completed", "skipped"].includes(candidate.status)
-  )
+  state.status = state.phases.every((candidate) => CLOSED_WORK_STATUSES.includes(candidate.status))
     ? "completed"
     : phase.status === "blocked"
       ? "blocked"
@@ -14705,7 +14793,7 @@ export async function finalCommitCommand(options: {
         );
       }
       for (const task of workflowTasks(phase).filter(
-        (item) => item.contextRequest && item.status !== "skipped"
+        (item) => item.contextRequest && item.status !== "skipped" && !closedElsewhere(item)
       )) {
         if (!loadedWorkflowTaskContext(state, phase, task))
           throw new Error(

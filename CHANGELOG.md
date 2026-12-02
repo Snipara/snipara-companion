@@ -2,6 +2,17 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.4
+
+Feedback from the CRM questions sprint (2026-12-02):
+
+- A `partial` outcome no longer reads as `blocked`. `task-commit --outcome partial` keeps the phase in progress and the workflow active; `phase-commit --outcome partial` marks the phase `partial`, moves on to the next phase, and counts as closed for the phases and tasks that depend on it. `phase-start <id>` reopens it. Before, both set the phase and the whole workflow to `blocked`, and the next phase was the partial one again. `blocked` is unchanged.
+- `workflow task-commit <phase> <task> --done-by "<session, branch or PR>"` records a pending or blocked task that another session did, without starting it here (which needed its context receipt). The reference is kept on the task (`doneBy`) and in the memory summary. Without `--done-by`, the refusal of a task that is not in progress now names the option.
+- `config --json` prints the configuration as JSON and exits 0; the API key is reported as set or not, never printed. It used to exit 1 on the unknown `--json`, which looked like a broken configuration.
+- `workflow start` prints each kind of plan advice (such as "Add simple tasks to phases") once per repository; `--json` and `--detail` still carry the whole list. The record is `.snipara/workflow/plan-advice-seen.json`.
+- A `partial` task can be resumed. When a phase has no other task left to start, `phase-start <id>` sets its partial tasks back to `pending` (the partial attempt stays in `attemptHistory`) and starts the next one, context tasks included; `task-retry` accepts a partial task too and resets the task itself, not its declared recovery task. A task that used all its attempts stays `partial` (still closed for its dependents), and `phase-start` says so. Before, a partial task with a context request could not be started again.
+- A task closed with `--done-by` no longer stops `phase-commit` and `final-commit`, which asked it for a local context receipt that only the other session had. The exemption holds only while the task is closed: `task-retry`, `phase-start` reopening a partial task, and a local `task-commit` clear `doneBy`, so a new attempt needs its own context receipt.
+
 ## 9.4.3
 
 - `init` also adds `validation/` (Sandbox validation receipts), `producer-loop/`, `code-overlay/` and `code-impact/` to `.gitignore`, each as `**/.snipara/<folder>/`. Companion writes them too, and they showed up untracked in the Vutler worktrees (76 validation files, 52 producer-loop files). `.snipara/project` (the project binding) and `.snipara/plans/` stay committable.

@@ -601,3 +601,150 @@ test("both final closure commands enforce required context and completed phases"
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /load its required context/);
 });
+
+test("a partial context task is reopened by phase-start and by task-retry", (t) => {
+  const f = fixture(t, simple());
+  assert.equal(f.start("code").status, 0);
+  const taskId = f.state().phases[0].tasks[0].id;
+  const partial = (summary) =>
+    f.run([
+      "workflow",
+      "task-commit",
+      "code",
+      taskId,
+      "--summary",
+      summary,
+      "--outcome",
+      "partial",
+      "--json",
+    ]);
+  assert.equal(partial("Half done").status, 0);
+  assert.equal(f.state().phases[0].tasks[0].status, "partial");
+  assert.equal(f.state().status, "active");
+
+  const reopened = f.run(["workflow", "phase-start", "code", "--json"]);
+  assert.equal(reopened.status, 0, reopened.stderr);
+  const task = f.state().phases[0].tasks[0];
+  assert.equal(task.status, "in_progress");
+  assert.equal(task.attempt, 2);
+  assert.ok(
+    task.attemptHistory.some((entry) => entry.status === "partial" && entry.summary === "Half done")
+  );
+
+  assert.equal(partial("Still one check left").status, 0);
+  const retry = f.run([
+    "workflow",
+    "task-retry",
+    "code",
+    taskId,
+    "--reason",
+    "Run the last check",
+    "--json",
+  ]);
+  assert.equal(retry.status, 0, retry.stderr);
+  assert.equal(f.state().phases[0].tasks[0].status, "pending");
+});
+
+test("a task another session did closes its phase and the workflow without a local context receipt", (t) => {
+  const f = fixture(t, simple());
+  const taskId = f.state().phases[0].tasks[0].id;
+  const recorded = f.run([
+    "workflow",
+    "task-commit",
+    "code",
+    taskId,
+    "--summary",
+    "Merged by S-502",
+    "--done-by",
+    "S-502",
+    "--json",
+  ]);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  assert.deepEqual(
+    f.calls().filter((call) => call.name === "snipara_context_query"),
+    []
+  );
+  const phase = f.run([
+    "workflow",
+    "phase-commit",
+    "code",
+    "--summary",
+    "Done elsewhere",
+    "--json",
+  ]);
+  assert.equal(phase.status, 0, phase.stderr);
+  const final = f.run(["workflow", "final-commit", "--summary", "Closed", "--json"]);
+  assert.equal(final.status, 0, final.stderr);
+});
+
+test("a partial task that used its last attempt stays partial when phase-start cannot start it", (t) => {
+  const f = fixture(t, simple());
+  assert.equal(f.start("code").status, 0);
+  const taskId = f.state().phases[0].tasks[0].id;
+  const partial = (summary) =>
+    f.run([
+      "workflow",
+      "task-commit",
+      "code",
+      taskId,
+      "--summary",
+      summary,
+      "--outcome",
+      "partial",
+      "--json",
+    ]);
+  const maxAttempts = f.state().phases[0].tasks[0].maxAttempts;
+  for (let attempt = 1; attempt < maxAttempts; attempt += 1) {
+    assert.equal(partial(`Attempt ${attempt}`).status, 0);
+    const reopened = f.run(["workflow", "phase-start", "code", "--json"]);
+    assert.equal(reopened.status, 0, reopened.stderr);
+  }
+  assert.equal(partial("Last attempt").status, 0);
+  assert.equal(f.state().phases[0].tasks[0].attempt, maxAttempts);
+
+  const refused = f.run(["workflow", "phase-start", "code", "--json"]);
+  assert.notEqual(refused.status, 0);
+  assert.match(
+    refused.stderr,
+    /has no eligible context task; partial task\(s\) .* used all their attempts/
+  );
+  const task = f.state().phases[0].tasks[0];
+  assert.equal(task.status, "partial");
+  assert.equal(task.summary, "Last attempt");
+});
+
+test("a --done-by task reset by task-retry needs its own context receipt again", (t) => {
+  const f = fixture(t, simple());
+  const taskId = f.state().phases[0].tasks[0].id;
+  const recorded = f.run([
+    "workflow",
+    "task-commit",
+    "code",
+    taskId,
+    "--summary",
+    "S-502 hit a wall",
+    "--done-by",
+    "S-502",
+    "--outcome",
+    "blocked",
+    "--json",
+  ]);
+  assert.equal(recorded.status, 0, recorded.stderr);
+  const retry = f.run([
+    "workflow",
+    "task-retry",
+    "code",
+    taskId,
+    "--reason",
+    "Do it here",
+    "--json",
+  ]);
+  assert.equal(retry.status, 0, retry.stderr);
+  const task = f.state().phases[0].tasks[0];
+  assert.equal(task.status, "pending");
+  assert.equal(task.doneBy, undefined);
+
+  const phase = f.run(["workflow", "phase-commit", "code", "--summary", "Nothing ran", "--json"]);
+  assert.notEqual(phase.status, 0);
+  assert.match(phase.stderr, /must load its required context before phase completion/);
+});

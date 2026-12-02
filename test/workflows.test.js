@@ -5644,3 +5644,125 @@ test("workflow does not claim hosted leases when session creation is refused", (
   const calls = fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
   assert.equal(calls.filter((c) => c.pathname.endsWith("/collaboration/leases")).length, 0);
 });
+
+test("partial commits close work without blocking the workflow, and --done-by records another session's task", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-workflow-partial-"));
+  const planFile = path.join(dir, "workflow-plan.json");
+  fs.writeFileSync(
+    planFile,
+    JSON.stringify({
+      mode: "standard",
+      steps: [
+        {
+          id: "build",
+          title: "Build",
+          query: "Build the feature",
+          tasks: [
+            { id: "mine", title: "Mine", query: "Build my part", files: ["src/mine.ts"] },
+            { id: "theirs", title: "Theirs", query: "Build their part", files: ["src/theirs.ts"] },
+          ],
+        },
+        {
+          id: "ship",
+          title: "Ship",
+          query: "Ship it",
+          depends_on: ["build"],
+          tasks: [{ id: "release", title: "Release", query: "Release it" }],
+        },
+      ],
+    }),
+    "utf8"
+  );
+  const preloadPath = writeWorkflowPreload(dir);
+  const env = {
+    SNIPARA_API_KEY: "test-key",
+    SNIPARA_PROJECT_ID: "project_1",
+    SNIPARA_API_URL: "https://api.example.test",
+  };
+  const run = (args) => runCli(args, { cwd: dir, nodeArgs: ["--require", preloadPath], env });
+  const state = () =>
+    JSON.parse(fs.readFileSync(path.join(dir, ".snipara", "workflow", "current.json"), "utf8"));
+  const ok = (result) => assert.equal(result.status, 0, result.stderr || result.stdout);
+
+  ok(run(["workflow", "start", "--goal", "Ship with gaps", "--plan-file", planFile, "--json"]));
+  ok(run(["workflow", "task-start", "build", "mine", "--json"]));
+  const partial = run([
+    "workflow",
+    "task-commit",
+    "build",
+    "mine",
+    "--summary",
+    "Done; the slow test was not run",
+    "--outcome",
+    "partial",
+    "--json",
+  ]);
+  ok(partial);
+  assert.equal(JSON.parse(partial.stdout).task.status, "partial");
+  assert.equal(state().status, "active");
+  assert.equal(state().phases[0].status, "in_progress");
+
+  const refused = run([
+    "workflow",
+    "task-commit",
+    "build",
+    "theirs",
+    "--summary",
+    "Done elsewhere",
+    "--json",
+  ]);
+  assert.notEqual(refused.status, 0);
+  assert.match(
+    `${refused.stderr}${refused.stdout}`,
+    /only in-progress tasks can be committed\. For work another session did, pass --done-by/
+  );
+
+  const elsewhere = run([
+    "workflow",
+    "task-commit",
+    "build",
+    "theirs",
+    "--summary",
+    "Merged by the other session",
+    "--done-by",
+    "session S-502, PR #70",
+    "--json",
+  ]);
+  ok(elsewhere);
+  const theirs = state().phases[0].tasks.find((task) => task.id === "theirs");
+  assert.equal(theirs.status, "completed");
+  assert.equal(theirs.doneBy, "session S-502, PR #70");
+
+  ok(
+    run([
+      "workflow",
+      "phase-commit",
+      "build",
+      "--summary",
+      "Built; one check left",
+      "--outcome",
+      "partial",
+      "--json",
+    ])
+  );
+  const afterPhase = state();
+  assert.equal(afterPhase.phases[0].status, "partial");
+  assert.equal(afterPhase.phases[0].tasks.find((task) => task.id === "mine").status, "partial");
+  assert.equal(afterPhase.status, "active");
+  assert.equal(afterPhase.currentPhaseId, "ship");
+  ok(run(["workflow", "phase-start", "ship", "--json"]));
+});
+
+test("config --json reports the configuration without the key and exits 0", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-config-json-"));
+  const key = ["config", "json", "fixture", "value"].join("-");
+  const result = runCli(["config", "--json"], {
+    cwd: dir,
+    env: { HOME: dir, SNIPARA_API_KEY: key, SNIPARA_PROJECT_ID: "project_1" },
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.ok(!result.stdout.includes(key));
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.apiKeySet, true);
+  assert.equal(typeof payload.configPath, "string");
+});

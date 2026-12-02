@@ -237,7 +237,12 @@ snipara-companion workflow task-retry implementation ui-slice \
 impact, verification, and commit gates for that task. `task-commit` records the
 outcome and evidence without pushing commits automatically. A blocked task can
 be retried until `max_attempts`; after that, the declared recovery task or an
-explicit contract revision is required. `parallel_group` is coordination
+explicit contract revision is required. A `partial` outcome closes the task or
+phase with part of the work done or unverified: the workflow goes on (it is not
+`blocked`), a phase that depends on it may start, and `phase-start <id>` reopens
+it. Work another session did is recorded with
+`task-commit <phase> <task> --done-by "<session, branch or PR>"`, without
+starting the task here. `parallel_group` is coordination
 metadata only: agents must still use Companion collaboration claims and locks
 before editing overlapping files.
 

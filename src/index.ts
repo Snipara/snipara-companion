@@ -3,6 +3,7 @@ export {
   buildPhaseBrief,
   assemblePhaseBrief,
   phasePlanAdvice,
+  unseenPlanAdvice,
 } from "./commands/workflow-phase-brief";
 export {
   buildReviewBrief,
@@ -830,8 +831,9 @@ program
 program
   .command("config")
   .description("Show current configuration")
-  .action(() => {
-    showConfig();
+  .option("--json", "Output as JSON (the API key is reported as set or not, never printed)")
+  .action((options: { json?: boolean }) => {
+    showConfig(options);
   });
 
 const validation = program
@@ -3491,6 +3493,10 @@ workflow
     []
   )
   .option("--strict", "Require passed evidence before completing this task")
+  .option(
+    "--done-by <ref>",
+    "Record a pending or blocked task that another session did (its session, branch or PR) without starting it here"
+  )
   .option("--json", "Print raw JSON")
   .action(async (phaseId, taskId, options) => {
     await workflowTaskCommitCommand({
@@ -3507,15 +3513,18 @@ workflow
       files: options.files,
       evidence: options.evidence,
       strict: Boolean(options.strict),
+      doneBy: options.doneBy,
       json: options.json,
     });
   });
 
 workflow
   .command("task-retry")
-  .description("Reset a blocked task or route it to its declared recovery task")
+  .description(
+    "Reset a blocked or partial task, or route a blocked one to its declared recovery task"
+  )
   .argument("<phaseId>", "Workflow phase id")
-  .argument("<taskId>", "Blocked task id")
+  .argument("<taskId>", "Blocked or partial task id")
   .requiredOption("-r, --reason <reason>", "What failed and what should change")
   .option("--recovery-task <taskId>", "Override the task contract's recovery task")
   .option("--json", "Print raw JSON")

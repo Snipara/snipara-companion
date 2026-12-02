@@ -378,7 +378,7 @@ export function buildTaskJourneyCard(
   const declaredDone =
     !!state &&
     state.phases.every((phase) =>
-      (phase.tasks ?? []).every((item) => ["completed", "skipped"].includes(item.status))
+      (phase.tasks ?? []).every((item) => ["completed", "skipped", "partial"].includes(item.status))
     );
   let status: TaskJourneyCard["status"] =
     !goal || !criteria.length
@@ -620,7 +620,7 @@ function applySupervision(
       ? card.blockers.filter((item) => !item.startsWith("Revalidation required:"))
       : card.blockers,
     localChangesObserved: scopedWorkChanges,
-    workDeclared: !!task && ["completed", "skipped"].includes(task.status),
+    workDeclared: !!task && ["completed", "skipped", "partial"].includes(task.status),
     recordedClosure: card.status === "closed",
     verificationKind: taskVerificationKind(card.task.verification),
     freshRecommendation: null,
@@ -1097,7 +1097,7 @@ async function executeTaskJourneyAction(options: TaskJourneyOptions): Promise<Ta
           "Record each task outcome before declaring the workflow closed as completed"
         );
       for (const phase of bound.state.phases.filter(
-        (item) => !["completed", "skipped"].includes(item.status)
+        (item) => !["completed", "skipped", "partial"].includes(item.status)
       ))
         selfCli(cwd, [
           "workflow",
