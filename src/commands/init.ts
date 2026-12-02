@@ -13,8 +13,14 @@ import * as path from "path";
 import { randomBytes } from "node:crypto";
 import { saveConfig, loadConfig, getConfigPath, isConfigured } from "../config/store";
 import { createClient, listProjectsForApiKey, type ApiKeyProjectSummary } from "../api/client";
-import { automationsInstallCommand, AutomationInstallConflictError, buildSniparaInstructionBlock, mergeMarkdownInstructionContent } from "./automations";
+import {
+  automationsInstallCommand,
+  AutomationInstallConflictError,
+  buildSniparaInstructionBlock,
+  mergeMarkdownInstructionContent,
+} from "./automations";
 import { codeHooksInstallCommand } from "./code";
+import { ensureCompanionStateIsGitIgnored } from "../runtime/local-state-path";
 import {
   collectLocalProjectHints,
   runProjectDeviceAuthorization,
@@ -91,19 +97,6 @@ function getNativeHookBlockReason(client: SetupClient): string | null {
   return reasons[client] ?? "This client is MCP-first; no native hook files are installed.";
 }
 
-function ensureCompanionConfigIsGitIgnored(projectDir: string): void {
-  const gitignorePath = path.join(projectDir, ".gitignore");
-  const ignoreEntry = "/.snipara/companion/";
-  const current = fs.existsSync(gitignorePath) ? fs.readFileSync(gitignorePath, "utf8") : "";
-  const entries = current.split(/\r?\n/).map((entry) => entry.trim());
-  if (entries.includes(ignoreEntry)) {
-    return;
-  }
-
-  const separator = current.length === 0 || current.endsWith("\n") ? "" : "\n";
-  fs.writeFileSync(gitignorePath, `${current}${separator}${ignoreEntry}\n`, "utf8");
-}
-
 function formatClientName(client: SetupClient): string {
   const names: Record<SetupClient, string> = {
     "claude-code": "Claude Code",
@@ -138,11 +131,15 @@ function buildClientWorkflowInstructionBlock(projectSlug: string, client: SetupC
     "- Auth: SNIPARA_API_KEY from the environment or client secret store; never commit keys.",
   ].join("\n");
   if (client !== "mistral") return reference;
-  return reference + [
-    "", "",
-    "Le Chat: use the Custom MCP Connector; Vibe: use the generated streamable-http configuration.",
-    "LangChain: use ChatMistralAI.bindTools. Mistral beforeRequestHooks, requestErrorHooks and responseHooks are model request hooks, not local agent lifecycle hooks.",
-  ].join("\n");
+  return (
+    reference +
+    [
+      "",
+      "",
+      "Le Chat: use the Custom MCP Connector; Vibe: use the generated streamable-http configuration.",
+      "LangChain: use ChatMistralAI.bindTools. Mistral beforeRequestHooks, requestErrorHooks and responseHooks are model request hooks, not local agent lifecycle hooks.",
+    ].join("\n")
+  );
 }
 
 function getClientInstructionFiles(client: SetupClient): string[] {
@@ -180,7 +177,9 @@ function ensureWorkflowInstructionFile(
   const filePath = path.join(projectDir, relativePath);
   const currentContent = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : undefined;
   const nextContent = mergeMarkdownInstructionContent(
-    relativePath, generatedContent, currentContent ?? null
+    relativePath,
+    generatedContent,
+    currentContent ?? null
   );
 
   if (currentContent === nextContent) {
@@ -1145,7 +1144,10 @@ export async function initCommand(options: {
     { cwd: projectDir, scope: "workspace" }
   );
   writeProjectBinding(projectDir, selectedProject.slug);
-  ensureCompanionConfigIsGitIgnored(projectDir);
+  const ignoredState = ensureCompanionStateIsGitIgnored(projectDir);
+  if (ignoredState.length > 0) {
+    console.log(`✓ Added to .gitignore, Companion's local state: ${ignoredState.join(", ")}`);
+  }
 
   const workflowInstructionResults = ensureWorkflowInstructions(
     projectDir,

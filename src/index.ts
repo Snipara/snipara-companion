@@ -21,6 +21,8 @@ import { createClient as createReviewClient } from "./api/client";
 export { quietCompanionHook } from "./commands/automations";
 export { readWorkflowPlanIdentity, readLocalGitState } from "./commands/workflows";
 export {
+  COMPANION_STATE_GITIGNORE_ENTRIES,
+  ensureCompanionStateIsGitIgnored,
   isLocalStatePath,
   isLocalStateStatusLine,
   withoutLocalStateStatusLines,

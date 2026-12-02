@@ -2,6 +2,10 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.2
+
+- `init` adds Companion's local state folders to `.gitignore`, next to `/.snipara/companion/`: `workflow/`, `collaboration/`, `context-pack/`, `team-sync/`, `activity/` and `stuck-guard/`, each as `**/.snipara/<folder>/` so the copies that hooks create in a subfolder are covered too. Before, a `git add .` put them in a commit (first seen in a FacturaDirecta session). Lines already present are kept, nothing is added when `.snipara/` is already ignored, and a second run changes nothing.
+
 ## 9.4.1
 
 - When hosted search abstains, `workflow task-start` (and `phase-start`, which starts the next task) still stops with no change to the workflow state, but the error now names the task, its context query and the server's diagnostics (status, `no_supporting_source`, judge minimum and best probability), and says how to go on: remove `contextRequest` from the task or narrow its query. The message keeps its first words, so existing matches still work.

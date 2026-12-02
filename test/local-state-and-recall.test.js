@@ -6,6 +6,8 @@ const test = require("node:test");
 const { execFileSync } = require("node:child_process");
 
 const {
+  COMPANION_STATE_GITIGNORE_ENTRIES,
+  ensureCompanionStateIsGitIgnored,
   isLocalStatePath,
   isLocalStateStatusLine,
   withoutLocalStateStatusLines,
@@ -57,4 +59,62 @@ test("a skipped impact is reported as skipped, not unavailable", () => {
   const codes = plan.missingChecks.map((gap) => gap.code);
   assert.ok(codes.includes("impact_skipped"));
   assert.ok(!codes.includes("impact_unavailable"));
+});
+
+test("init's .gitignore entries keep Companion state out of git add . at any depth", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "companion-ignore-"));
+  const git = (...args) => execFileSync("git", args, { cwd: dir, encoding: "utf8" });
+  git("init", "-q");
+  fs.writeFileSync(path.join(dir, ".gitignore"), "node_modules/\n/.snipara/companion/");
+
+  const added = ensureCompanionStateIsGitIgnored(dir);
+  assert.deepEqual(
+    added,
+    COMPANION_STATE_GITIGNORE_ENTRIES.filter((e) => e !== "/.snipara/companion/")
+  );
+  const written = fs.readFileSync(path.join(dir, ".gitignore"), "utf8");
+  assert.ok(
+    written.startsWith("node_modules/\n/.snipara/companion/\n# Snipara Companion local state\n"),
+    written
+  );
+  assert.deepEqual(ensureCompanionStateIsGitIgnored(dir), []);
+  assert.equal(fs.readFileSync(path.join(dir, ".gitignore"), "utf8"), written);
+
+  for (const file of [
+    ".snipara/companion/config.json",
+    ".snipara/workflow/state.json",
+    ".snipara/collaboration/session.json",
+    ".snipara/context-pack/latest.json",
+    ".snipara/team-sync/session.json",
+    "packages/app/.snipara/activity/session.json",
+    "packages/app/.snipara/stuck-guard/a.json",
+    ".snipara/plans/kept.md",
+    "src/index.ts",
+  ]) {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), "{}\n");
+  }
+  git("add", ".");
+  assert.deepEqual(git("diff", "--cached", "--name-only").trim().split("\n").sort(), [
+    ".gitignore",
+    ".snipara/plans/kept.md",
+    "src/index.ts",
+  ]);
+});
+
+test("init adds nothing when .gitignore already ignores every .snipara folder", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "companion-ignore-all-"));
+  fs.writeFileSync(path.join(dir, ".gitignore"), ".snipara/\n");
+  assert.deepEqual(ensureCompanionStateIsGitIgnored(dir), []);
+  assert.equal(fs.readFileSync(path.join(dir, ".gitignore"), "utf8"), ".snipara/\n");
+
+  const fresh = fs.mkdtempSync(path.join(os.tmpdir(), "companion-ignore-new-"));
+  assert.equal(
+    ensureCompanionStateIsGitIgnored(fresh).length,
+    COMPANION_STATE_GITIGNORE_ENTRIES.length
+  );
+  assert.equal(
+    fs.readFileSync(path.join(fresh, ".gitignore"), "utf8"),
+    ["# Snipara Companion local state", ...COMPANION_STATE_GITIGNORE_ENTRIES, ""].join("\n")
+  );
 });
