@@ -46,6 +46,10 @@ export const COMPANION_STATE_GITIGNORE_ENTRIES: readonly string[] = [
   "**/.snipara/team-sync/",
   "**/.snipara/activity/",
   "**/.snipara/stuck-guard/",
+  "**/.snipara/validation/",
+  "**/.snipara/producer-loop/",
+  "**/.snipara/code-overlay/",
+  "**/.snipara/code-impact/",
 ];
 
 const COMPANION_STATE_GITIGNORE_COMMENT = "# Snipara Companion local state";

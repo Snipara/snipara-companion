@@ -88,6 +88,10 @@ test("init's .gitignore entries keep Companion state out of git add . at any dep
     ".snipara/team-sync/session.json",
     "packages/app/.snipara/activity/session.json",
     "packages/app/.snipara/stuck-guard/a.json",
+    ".snipara/validation/run/receipt.json",
+    ".snipara/producer-loop/a.json",
+    ".snipara/code-overlay/latest.json",
+    "packages/app/.snipara/code-impact/latest.json",
     ".snipara/plans/kept.md",
     "src/index.ts",
   ]) {

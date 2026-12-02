@@ -2,6 +2,10 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.3
+
+- `init` also adds `validation/` (Sandbox validation receipts), `producer-loop/`, `code-overlay/` and `code-impact/` to `.gitignore`, each as `**/.snipara/<folder>/`. Companion writes them too, and they showed up untracked in the Vutler worktrees (76 validation files, 52 producer-loop files). `.snipara/project` (the project binding) and `.snipara/plans/` stay committable.
+
 ## 9.4.2
 
 - `init` adds Companion's local state folders to `.gitignore`, next to `/.snipara/companion/`: `workflow/`, `collaboration/`, `context-pack/`, `team-sync/`, `activity/` and `stuck-guard/`, each as `**/.snipara/<folder>/` so the copies that hooks create in a subfolder are covered too. Before, a `git add .` put them in a commit (first seen in a FacturaDirecta session). Lines already present are kept, nothing is added when `.snipara/` is already ignored, and a second run changes nothing.
