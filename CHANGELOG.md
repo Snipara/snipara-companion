@@ -2,6 +2,14 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.6
+
+Collaboration guard, from a managed workflow that blocked its own push (dogfood, 2026-12-04):
+
+- In a linked git worktree, the `pre-commit` and `pre-push` hooks resolve the checkout root again. Git gives such a hook `GIT_DIR` without `GIT_WORK_TREE`, and the hook runs Companion from `packages/cli` (`pnpm --filter … exec`), so Git took that folder for the work tree: every tracked file read as deleted (865 guard resources for a 65-file push) and the per-worktree actor id was the hash of the wrong folder, so the leases `workflow start` had claimed in that worktree came back as another actor's `advisory_lease` conflicts. The same command run by hand was CLEAR.
+- `--ack-review-only` (and `SNIPARA_COLLABORATION_GUARD_ACK_REVIEW_ONLY=1`) is no longer defeated by a conflict whose own decision is `WATCH`: only the conflicts that ask for a review decide, and each of them must be review-only (`sibling_worktree_overlap`, `decision_consistency_review`, `stale_session_overlap`, `stale_lease_overlap`). A lease someone else holds that needs a review, an acknowledgement or blocks still fails.
+- On the first push of a branch (no upstream yet) the `pre-push` profile reads the files of every commit no remote has (`git log HEAD --not --remotes`), not only those of the last commit.
+
 ## 9.4.5
 
 Feedback from the Vutler sessions on 9.4.4 (2026-12-02), workflow and efficiency:

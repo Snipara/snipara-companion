@@ -10,7 +10,7 @@
  */
 import { boundJson, countBy } from "../runtime/bounded-output";
 import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
-import { hookGitEnvironment, readStagedPaths } from "./hook-git";
+import { hookGitEnvironment, hookWorkTreeRoot, readStagedPaths } from "./hook-git";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -1837,6 +1837,28 @@ function readGitPrePushFiles(rootDir: string): string[] {
       return upstreamFiles;
     }
   }
+  // No upstream yet (first push of a branch): the commits no remote has, not only the last one.
+  if (!upstream && readGitValue(rootDir, ["for-each-ref", "--count=1", "refs/remotes"])) {
+    const unpushed = readGitValue(rootDir, [
+      "rev-list",
+      "--max-count=1",
+      "HEAD",
+      "--not",
+      "--remotes",
+    ]);
+    if (!unpushed) return [];
+    const unpushedFiles = readGitChangedFiles(rootDir, [
+      "log",
+      // A merge commit shows no files by default: --cc adds those it changed itself.
+      "--cc",
+      "--name-only",
+      "--format=",
+      "HEAD",
+      "--not",
+      "--remotes",
+    ]);
+    if (unpushedFiles.length > 0) return unpushedFiles;
+  }
   const headFiles = readGitChangedFiles(rootDir, ["diff", "--name-only", "HEAD~1..HEAD"]);
   return headFiles.length > 0
     ? headFiles
@@ -1850,7 +1872,8 @@ function readGitChangedFiles(rootDir: string, args: string[]): string[] {
 
 function resolveRepoRoot(cwd: string): string {
   const resolved = path.resolve(cwd);
-  const gitRoot = readGitValue(resolved, ["rev-parse", "--show-toplevel"]);
+  const gitRoot =
+    hookWorkTreeRoot(resolved) ?? readGitValue(resolved, ["rev-parse", "--show-toplevel"]);
   return gitRoot ? path.resolve(gitRoot) : resolved;
 }
 
@@ -2892,12 +2915,19 @@ function isReviewOnlyGuardEvaluation(
   if (evaluation.conflicts.length === 0) {
     return false;
   }
-  return evaluation.conflicts.every((conflict) => {
-    if (!REVIEW_ONLY_ACK_CONFLICT_CODES.has(conflict.code)) {
-      return false;
-    }
-    return conflict.decision === "REVIEW_REQUIRED" || conflict.decision === "WATCH";
-  });
+  // A WATCH (or CLEAR) conflict asks for nothing, whatever its code: it cannot make the evaluation
+  // non-acknowledgeable. Every conflict that asks for a review must be a review-only code, and
+  // there must be one, so that a lease someone else holds still needs a handoff.
+  const needingReview = evaluation.conflicts.filter(
+    (conflict) => conflict.decision !== "WATCH" && conflict.decision !== "CLEAR"
+  );
+  return (
+    needingReview.length > 0 &&
+    needingReview.every(
+      (conflict) =>
+        conflict.decision === "REVIEW_REQUIRED" && REVIEW_ONLY_ACK_CONFLICT_CODES.has(conflict.code)
+    )
+  );
 }
 
 interface CollaborationGuardEnforcementSummary {

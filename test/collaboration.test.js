@@ -1938,3 +1938,134 @@ test("workflow start migrates shared-actor leases before it saves the per-worktr
   assert.equal(saved.leases.find((l) => l.id === "legacy").status, "RELEASED");
   assert.equal(saved.actorId.startsWith("session_1:wt-"), true);
 });
+
+function guardRequest(logPath) {
+  return readCollaborationLog(logPath).find((r) => r.path.endsWith("/collaboration/guard")).body;
+}
+
+function unpushedWorktree(t) {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  fs.writeFileSync(
+    preloadPath,
+    fs.readFileSync(preloadPath, "utf8").replace("decision: 'BLOCKED'", "decision: 'CLEAR'")
+  );
+  fs.mkdirSync(path.join(sibling, "sub"));
+  fs.writeFileSync(path.join(sibling, "sub", "first.md"), "first\n");
+  identityGit(sibling, "add", ".");
+  identityGit(sibling, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "first unpushed");
+  fs.writeFileSync(path.join(sibling, "second.md"), "second\n");
+  identityGit(sibling, "add", ".");
+  identityGit(sibling, "-c", "core.hooksPath=/dev/null", "commit", "-qm", "second unpushed");
+  return { dir, sibling, preloadPath };
+}
+
+const PRE_PUSH_GUARD_ARGS = [
+  "collab",
+  "guard",
+  "--profile",
+  "pre-push",
+  "--resource",
+  "SURFACE:checkout-git-write",
+  "--json",
+];
+
+test("pre-push guard reads every commit no remote has on the first push of a branch", (t) => {
+  const { dir, sibling, preloadPath } = unpushedWorktree(t);
+  const logPath = path.join(dir, "first-push.log");
+  const result = runCli(PRE_PUSH_GUARD_ARGS, {
+    cwd: sibling,
+    env: hostedEnv({ SNIPARA_AGENT_ID: "", SNIPARA_TEST_COLLAB_LOG: logPath }),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual([...guardRequest(logPath).files].sort(), ["second.md", "sub/first.md"]);
+});
+
+test("pre-push guard inside a linked worktree's hook keeps the checkout root and the worktree actor", (t) => {
+  const { dir, sibling, preloadPath } = unpushedWorktree(t);
+  const logPath = path.join(dir, "hook-push.log");
+  // What `git push` gives the hook in a linked worktree, then `pnpm --filter … exec` moves cwd.
+  const result = runCli(PRE_PUSH_GUARD_ARGS, {
+    cwd: path.join(sibling, "sub"),
+    env: hostedEnv({
+      SNIPARA_AGENT_ID: "",
+      SNIPARA_TEST_COLLAB_LOG: logPath,
+      GIT_DIR: identityGit(sibling, "rev-parse", "--absolute-git-dir"),
+      INIT_CWD: sibling,
+      PWD: sibling,
+    }),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const body = guardRequest(logPath);
+  assert.deepEqual([...body.files].sort(), ["second.md", "sub/first.md"]);
+  assert.equal(
+    body.actorId,
+    buildCollaborationActor({}, { sessionId: "session_1" }, fs.realpathSync(sibling)).actorId
+  );
+  assert.equal(fs.existsSync(path.join(sibling, "sub", COLLABORATION_STATE_RELATIVE_PATH)), false);
+});
+
+test("a WATCH conflict does not defeat a review-only acknowledgement, a lease needing review does", () => {
+  const conflict = (code, decision) => ({
+    code,
+    decision,
+    severity: decision === "WATCH" ? "WATCH" : "WARNING",
+    resource: { kind: "SURFACE", id: "deployment" },
+    conflictingActor: { actorId: "other", actorType: "AGENT" },
+    reason: "",
+    recommendedAction: "",
+  });
+  const fails = (conflicts, decision = "REVIEW_REQUIRED") =>
+    shouldFailCollaborationGuard({
+      hostedStatus: "ok",
+      evaluation: {
+        decision,
+        severity: "WARNING",
+        evaluatedAt: "2026-12-04T00:00:00.000Z",
+        resources: [],
+        conflicts,
+        recommendedActions: [],
+      },
+      enforce: true,
+      ackReviewOnly: true,
+    });
+  const sibling = conflict("sibling_worktree_overlap", "REVIEW_REQUIRED");
+  assert.equal(fails([sibling, conflict("advisory_lease", "WATCH")]), false);
+  assert.equal(fails([sibling, conflict("watch_lease", "WATCH")]), false);
+  assert.equal(fails([sibling, conflict("advisory_lease", "REVIEW_REQUIRED")]), true);
+  assert.equal(fails([conflict("advisory_lease", "WATCH")]), true);
+  assert.equal(fails([sibling, conflict("exclusive_lease", "BLOCKED")], "BLOCKED"), true);
+  assert.equal(
+    fails([sibling, conflict("requires_ack_lease", "REQUIRES_ACK")], "REQUIRES_ACK"),
+    true
+  );
+});
+
+test("pre-push guard counts a file only an unpushed merge commit changed (Codex P2 on #183)", (t) => {
+  const { dir, sibling, preloadPath } = unpushedWorktree(t);
+  const noHooks = ["-c", "core.hooksPath=/dev/null"];
+  identityGit(sibling, "checkout", "-qb", "topic/side", "HEAD~2");
+  fs.writeFileSync(path.join(sibling, "side.md"), "side\n");
+  identityGit(sibling, "add", ".");
+  identityGit(sibling, ...noHooks, "commit", "-qm", "side unpushed");
+  identityGit(sibling, "checkout", "-q", "topic/sibling");
+  identityGit(sibling, ...noHooks, "merge", "-q", "--no-ff", "--no-commit", "topic/side");
+  fs.writeFileSync(path.join(sibling, "example.ts"), "export const MergeOnly = 1;\n");
+  identityGit(sibling, "add", ".");
+  identityGit(sibling, ...noHooks, "commit", "-qm", "merge with its own change");
+  const logPath = path.join(dir, "merge-push.log");
+  const result = runCli(PRE_PUSH_GUARD_ARGS, {
+    cwd: sibling,
+    env: hostedEnv({ SNIPARA_AGENT_ID: "", SNIPARA_TEST_COLLAB_LOG: logPath }),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.deepEqual([...guardRequest(logPath).files].sort(), [
+    "example.ts",
+    "second.md",
+    "side.md",
+    "sub/first.md",
+  ]);
+});
