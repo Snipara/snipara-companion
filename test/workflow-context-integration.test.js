@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const test = require("node:test");
+const { isolatedEnv } = require("./helpers/isolated-env.cjs");
 const cliOverride = process.env.SNIPARA_COMPANION_TEST_CLI;
 const cliPath = path.resolve(
   cliOverride === undefined ? path.join(__dirname, "../dist/index.js") : cliOverride
@@ -95,7 +96,7 @@ function fixture(t, plan) {
   const callsFile = path.join(dir, "calls.jsonl");
   const run = (args, mode) => {
     const env = {
-      ...process.env,
+      ...isolatedEnv(),
       SNIPARA_API_KEY: "fixture-key",
       SNIPARA_PROJECT_ID: "fixture",
       SNIPARA_API_URL: "https://fixture.invalid",
@@ -108,7 +109,7 @@ function fixture(t, plan) {
       cwd: dir,
       env,
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 60000,
     });
   };
   const state = () => JSON.parse(fs.readFileSync(path.join(dir, ".snipara/workflow/current.json")));

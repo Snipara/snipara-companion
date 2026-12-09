@@ -6,6 +6,14 @@ import * as path from "node:path";
 const VERSION_CHECK_TTL_MS = 24 * 60 * 60 * 1000;
 const VERSION_CHECK_TIMEOUT_MS = 1800;
 
+/** The npm probe's cap; SNIPARA_COMPANION_NPM_TIMEOUT_MS (100 to 30000) overrides it, for slow machines and tests. */
+function versionCheckTimeoutMs(): number {
+  const value = Number(process.env.SNIPARA_COMPANION_NPM_TIMEOUT_MS);
+  return Number.isFinite(value) && value >= 100 && value <= 30_000
+    ? value
+    : VERSION_CHECK_TIMEOUT_MS;
+}
+
 interface VersionCheckCache {
   checkedAt: string;
   latestVersion: string;
@@ -100,7 +108,7 @@ function resolveLatestVersion(): string | null {
     const latestVersion = execFileSync("npm", ["view", "snipara-companion", "version"], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
-      timeout: VERSION_CHECK_TIMEOUT_MS,
+      timeout: versionCheckTimeoutMs(),
     }).trim();
     if (latestVersion) {
       writeCache(file, latestVersion);

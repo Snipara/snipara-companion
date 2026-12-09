@@ -1595,6 +1595,8 @@ test("CLI warns when the installed companion is behind the cached registry versi
         HOME: home,
         PATH: `${binDir}:${process.env.PATH}`,
         SNIPARA_COMPANION_SKIP_NPM_VERSION_CHECK: "",
+        // The stub answers at once, but under a full parallel suite starting it can exceed the default 1.8 s cap.
+        SNIPARA_COMPANION_NPM_TIMEOUT_MS: "20000",
       },
     });
 

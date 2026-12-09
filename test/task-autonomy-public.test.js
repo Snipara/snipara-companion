@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
+const { isolatedEnv } = require("./helpers/isolated-env.cjs");
 
 const override = process.env.SNIPARA_COMPANION_TEST_CLI;
 const cli = path.resolve(
@@ -46,7 +47,7 @@ function fixture(t) {
       encoding: "utf8",
       timeout: 30000,
       env: {
-        ...process.env,
+        ...isolatedEnv(),
         NODE_OPTIONS: `--require=${preload}`,
         SNIPARA_LOCAL_ONLY: "1",
         SNIPARA_COMPANION_SKIP_NPM_VERSION_CHECK: "1",

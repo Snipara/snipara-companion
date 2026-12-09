@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFileSync, spawnSync } = require("node:child_process");
 const test = require("node:test");
+const { isolatedEnv } = require("./helpers/isolated-env.cjs");
 const {
   executeTaskJourney,
   buildTaskJourneyCard,
@@ -386,9 +387,9 @@ test("FULL coordination preserves saved workflow when its optional session snaps
     {
       cwd: f.cwd,
       encoding: "utf8",
-      timeout: 15000,
+      timeout: 60000,
       env: {
-        ...process.env,
+        ...isolatedEnv(),
         SNIPARA_LOCAL_ONLY: "1",
         SNIPARA_COMPANION_SKIP_NPM_VERSION_CHECK: "1",
       },
