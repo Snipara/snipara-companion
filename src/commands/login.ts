@@ -10,7 +10,8 @@
  * a personal key that expires after 30 days.
  */
 import { saveConfig, loadConfig, getConfigPath } from "../config/store";
-import { execSync } from "child_process";
+import { deviceAuthBaseUrl } from "../config/endpoints";
+import { spawn } from "child_process";
 import { randomBytes } from "node:crypto";
 import {
   addExplicitProjectHint,
@@ -55,16 +56,35 @@ interface TokenResponse {
 
 /**
  * Best-effort browser open. Silent if unavailable — we also print the URL.
+ * The URL comes from the server's device response, so it never goes through a shell: only http(s) URLs are opened,
+ * and the browser launcher receives the URL as one argument.
  */
-function openBrowser(url: string): void {
-  const cmd =
-    process.platform === "darwin"
-      ? `open ${JSON.stringify(url)}`
-      : process.platform === "win32"
-        ? `start "" ${JSON.stringify(url)}`
-        : `xdg-open ${JSON.stringify(url)}`;
+export function browserCommand(
+  url: string,
+  platform: typeof process.platform = process.platform
+): [string, string[]] | null {
+  let parsed: URL;
   try {
-    execSync(cmd, { stdio: "ignore" });
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+  const href = parsed.href;
+  if (platform === "darwin") return ["open", [href]];
+  if (platform === "win32") return ["rundll32", ["url.dll,FileProtocolHandler", href]];
+  return ["xdg-open", [href]];
+}
+
+function openBrowser(url: string): void {
+  const command = browserCommand(url);
+  if (!command) return;
+  try {
+    const child = spawn(command[0], command[1], { stdio: "ignore", detached: true, shell: false });
+    child.on("error", () => {
+      // User will open the URL manually from the printed output
+    });
+    child.unref();
   } catch {
     // User will open the URL manually from the printed output
   }
@@ -162,7 +182,7 @@ export async function loginCommand(options: LoginCommandOptions = {}): Promise<v
   saveConfig(
     {
       apiKey: authorization.apiKey,
-      apiUrl: authorization.serverUrl ?? apiUrl,
+      apiUrl: authorization.serverUrl,
       projectId: authorization.projectId,
       sessionId: createSessionId(),
       ...(options.client ? { client: options.client } : {}),
@@ -181,7 +201,8 @@ export async function loginCommand(options: LoginCommandOptions = {}): Promise<v
 async function userKeyLoginCommand(apiUrl: string): Promise<void> {
   console.log("\nSnipara user-key login\n");
 
-  const device = await startDeviceFlow(apiUrl);
+  const authUrl = deviceAuthBaseUrl(apiUrl);
+  const device = await startDeviceFlow(authUrl);
 
   console.log("Opening browser to authorize this device...");
   console.log(`\n  Verification URL: ${device.verification_uri}`);
@@ -191,7 +212,7 @@ async function userKeyLoginCommand(apiUrl: string): Promise<void> {
 
   console.log("Waiting for authorization...");
   const token = await pollForToken(
-    apiUrl,
+    authUrl,
     device.device_code,
     device.interval ?? DEFAULT_POLL_INTERVAL_SECONDS
   );

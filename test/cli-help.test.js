@@ -2072,6 +2072,66 @@ test("login uses browser project authorization by default", () => {
   assert.equal(tokenRequest.body.client_id, "claude-code");
 });
 
+for (const scenario of [
+  { name: "without --api-url", args: [] },
+  { name: "with the web origin as --api-url", args: ["--api-url", "https://www.snipara.com"] },
+]) {
+  test(`login ${scenario.name} uses the web device flow and saves the public MCP URL`, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-companion-login-public-url-"));
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-companion-login-public-home-"));
+    const callsPath = path.join(dir, "calls.jsonl");
+    fs.writeFileSync(path.join(dir, "package.json"), "{}", "utf8");
+    const preloadPath = path.join(dir, "preload.js");
+    fs.writeFileSync(
+      preloadPath,
+      [
+        "const fs = require('node:fs');",
+        "const childProcess = require('node:child_process');",
+        "const originalExecFileSync = childProcess.execFileSync;",
+        "childProcess.execFileSync = (command, args, options) =>",
+        "  ['open', 'xdg-open', 'cmd'].includes(command) ? Buffer.from('') : originalExecFileSync(command, args, options);",
+        "globalThis.fetch = async (url) => {",
+        `  fs.appendFileSync(${JSON.stringify(callsPath)}, String(url) + '\\n');`,
+        "  const ok = (data) => ({ ok: true, status: 200, statusText: 'OK', json: async () => data });",
+        "  if (String(url) === 'https://www.snipara.com/api/oauth/device/code') {",
+        "    return ok({ device_code: 'device-code-public-url-1234567890123456789', user_code: 'PUBLIC-URL',",
+        "      verification_uri_complete: 'https://www.snipara.com/device?code=PUBLIC-URL', expires_in: 1800, interval: 1 });",
+        "  }",
+        "  if (String(url) === 'https://www.snipara.com/api/oauth/device/token') {",
+        "    // Production answered with its private Docker address.",
+        "    return ok({ api_key: 'snp-weekly-key', project_id: 'proj_weekly', project_slug: 'weekly-meeting',",
+        "      project_name: 'Weekly Meeting', server_url: 'http://snipara-mcp:8000' });",
+        "  }",
+        "  return { ok: false, status: 404, statusText: 'Not Found', text: async () => 'not found', json: async () => ({}) };",
+        "};",
+        "",
+      ].join("\n"),
+      "utf8"
+    );
+
+    const result = runCli(
+      ["login", "--client", "claude-code", "-p", "weekly-meeting", ...scenario.args],
+      {
+        cwd: dir,
+        env: { HOME: home },
+        nodeArgs: ["-r", preloadPath],
+      }
+    );
+
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    const urls = fs.readFileSync(callsPath, "utf8").trim().split(/\r?\n/);
+    assert.equal(urls[0], "https://www.snipara.com/api/oauth/device/code");
+    assert.ok(
+      urls.slice(1).every((url) => url === "https://www.snipara.com/api/oauth/device/token")
+    );
+    const config = JSON.parse(
+      fs.readFileSync(path.join(dir, ".snipara", "companion", "config.json"), "utf8")
+    );
+    assert.equal(config.apiUrl ?? "https://api.snipara.com", "https://api.snipara.com");
+    assert.doesNotMatch(JSON.stringify(config), /snipara-mcp:8000/);
+  });
+}
+
 test("init uses git remote repo slug when the project has no GitHub repo attached yet", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-companion-git-project-"));
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-companion-git-home-"));

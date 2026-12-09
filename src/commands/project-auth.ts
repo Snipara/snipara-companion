@@ -11,6 +11,7 @@ import * as path from "path";
 import * as os from "os";
 import { execFileSync } from "child_process";
 import { getConfigPath } from "../config/store";
+import { deviceAuthBaseUrl, publicMcpServerUrl } from "../config/endpoints";
 
 const PROJECT_DEVICE_CLIENT_ID = "snipara-companion";
 const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
@@ -48,7 +49,7 @@ export interface ProjectDeviceAuthorizationResult {
   projectId: string;
   projectSlug: string;
   projectName?: string;
-  serverUrl?: string;
+  serverUrl: string;
 }
 
 interface SniparaStoredToken {
@@ -456,7 +457,9 @@ export async function runProjectDeviceAuthorization(args: {
   localProjectHints: LocalProjectHints;
 }): Promise<ProjectDeviceAuthorizationResult> {
   const clientId = setupClientToDeviceClientId(args.client);
-  const device = await startProjectDeviceFlow({ apiUrl: args.apiUrl, clientId });
+  // The device flow lives on the web app, not on the MCP API that apiUrl names.
+  const authUrl = deviceAuthBaseUrl(args.apiUrl);
+  const device = await startProjectDeviceFlow({ apiUrl: authUrl, clientId });
   const verificationUrl = appendDeviceFlowHints(
     device.verification_uri_complete,
     args.localProjectHints
@@ -471,7 +474,7 @@ export async function runProjectDeviceAuthorization(args: {
 
   console.log("Waiting for browser authorization...");
   const token = await pollForProjectDeviceToken({
-    apiUrl: args.apiUrl,
+    apiUrl: authUrl,
     clientId,
     deviceCode: device.device_code,
     intervalSeconds: device.interval,
@@ -496,6 +499,6 @@ export async function runProjectDeviceAuthorization(args: {
     projectId: token.project_id,
     projectSlug: token.project_slug,
     projectName: token.project_name,
-    serverUrl: token.server_url,
+    serverUrl: publicMcpServerUrl(token.server_url, args.apiUrl),
   };
 }
