@@ -18,6 +18,13 @@ export {
   gitState,
 } from "./commands/review";
 import { reviewCommand, recordCheckCommand, verdictCommand } from "./commands/review";
+import { reviewerBlock } from "./commands/reviewer-block";
+export {
+  buildReviewerBlock,
+  changedLinesByFile,
+  outsideCallersOfChangedSymbols,
+  reviewerBlock,
+} from "./commands/reviewer-block";
 import { createClient as createReviewClient } from "./api/client";
 export { quietCompanionHook } from "./commands/automations";
 export { readWorkflowPlanIdentity, readLocalGitState } from "./commands/workflows";
@@ -5672,7 +5679,7 @@ program
   .option("-t, --task <task>", "What the change was meant to do (default: the commit message)")
   .option(
     "--base <ref>",
-    "Review from this ref (default: remote default branch merge-base; HEAD^1 if already merged)"
+    "Review from this ref (default: merge-base with the nearest of the remote default branch, origin/main, origin/master and origin/dev; HEAD^1 if already merged)"
   )
   .option(
     "--reviewer <command>",
@@ -5683,6 +5690,7 @@ program
   .option("--exclude <paths...>", "Exclude these changed paths (Git pathspecs)")
   .option("--timeout-seconds <seconds>", "Give up after this long", "600")
   .option("--no-memory", "Do not add the project's recorded memories about the task to the brief")
+  .option("--force", "Review even when a check recorded for this tree failed")
   .option("--json", "Print the receipt as JSON")
   .action(async (options) => {
     let memories: string[] | undefined;
@@ -5708,6 +5716,7 @@ program
       reviewer: options.reviewer,
       timeoutSeconds: Number.parseInt(options.timeoutSeconds, 10),
       memories,
+      force: Boolean(options.force),
       json: Boolean(options.json),
     });
   });
@@ -5718,9 +5727,17 @@ const verdict = program
     "Say what was checked for the current commit: verified, partial or not verified; only blocker findings block verified (major and minor do not)"
   )
   .option("--require <state>", "Exit 2 unless the commit reaches this state (verified)")
+  .option(
+    "--markdown",
+    "Print a reviewer block for a pull request: verdict, checks, review findings, last collaboration guard, and the changed code that is called from outside the diff"
+  )
   .option("--json", "Print JSON")
   .action((options) => {
-    process.exitCode = verdictCommand({ require: options.require, json: Boolean(options.json) });
+    process.exitCode = verdictCommand({
+      require: options.require,
+      json: Boolean(options.json),
+      format: options.markdown ? (verdict, cwd) => reviewerBlock(cwd, verdict) : undefined,
+    });
   });
 verdict
   .command("record-check")

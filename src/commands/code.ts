@@ -219,7 +219,7 @@ export interface LocalCodeOverlayExcludedFile {
 
 export interface LocalCodeOverlayManifest {
   version: "snipara.local_code_overlay.v2";
-  extractorVersion: 2 | 3 | 4;
+  extractorVersion: 2 | 3 | 4 | 5;
   generatedAt: string;
   indexedAt: string;
   repoRoot: string;
@@ -463,8 +463,8 @@ const SUPPORTED_EXTENSIONS = new Map<string, LocalCodeOverlayFile["language"]>([
 ]);
 
 const DEFAULT_MAX_FILES = 5000;
-/** 4: Python relative imports and imported submodules are extracted. */
-const LOCAL_EXTRACTOR_VERSION = 4;
+/** 5: Python calls are extracted, and a Python symbol keeps its own line and kind. */
+const LOCAL_EXTRACTOR_VERSION = 5;
 const DEFAULT_MAX_FILE_BYTES = 1024 * 1024;
 /** Above the per-file cap a file is indexed for imports only, up to this size; beyond it, it is excluded. */
 const MAX_IMPORTS_ONLY_FILE_BYTES = 8 * 1024 * 1024;
@@ -1197,81 +1197,187 @@ function extractTypeScript(content: string, filePath: string): ExtractedLocalCod
   return { symbols, imports, references, edges };
 }
 
+/**
+ * Blanks comments and string contents and keeps every newline: a call quoted in a docstring is not
+ * a call. A string keeps its opening quote, so a line that starts with one keeps its indent.
+ */
+function maskPythonLiterals(content: string): { masked: string; continued: Set<number> } {
+  // Lines (from 0) that begin inside a string: their indent is the string's, not the block's.
+  const continued = new Set<number>();
+  let line = 0;
+  let cursor = 0;
+  // The two branches of a string body never match the same character: no backtracking blow-up on an
+  // unclosed string full of backslashes. A backslash also carries a quoted string over a line end.
+  const masked = content.replace(
+    /("""|''')(?:\\[\s\S]|[^\\])*?\1|#[^\n]*|"(?:\\[\s\S]|[^"\\\n])*"|'(?:\\[\s\S]|[^'\\\n])*'/g,
+    (literal: string, _quote: string | undefined, offset: number) => {
+      for (; cursor < offset; cursor += 1) if (content[cursor] === "\n") line += 1;
+      for (let more = literal.split("\n").length - 1; more > 0; more -= 1)
+        continued.add(line + more);
+      return literal.replace(/[^\n]/g, (char, at: number) =>
+        at === 0 && char !== "#" ? char : " "
+      );
+    }
+  );
+  return { masked, continued };
+}
+
+/** Words that can stand before a parenthesis without calling anything. */
+const PYTHON_KEYWORDS = new Set(
+  "and as assert await del elif else except for from if import in is lambda not or raise return while with yield".split(
+    " "
+  )
+);
+
 function extractPython(content: string, filePath: string): ExtractedLocalCode {
   const symbols: LocalCodeOverlaySymbol[] = [];
   const imports: LocalCodeOverlayImport[] = [];
-  const symbolPattern = /^(\s*)(class|def|async\s+def)\s+([A-Za-z_][\w]*)/gm;
+  const references: LocalCodeOverlayReference[] = [];
+  // The indent is spaces and tabs only: `\s` also took the blank lines above, which moved the
+  // symbol's line up and made every top-level function after a blank line a "method".
+  const symbolPattern = /^([ \t]*)(class|def|async[ \t]+def)[ \t]+([A-Za-z_][\w]*)/;
+  const callPattern =
+    /(?<![\w.])(?<!\b(?:def|class)[ \t]+)([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[ \t]*\(/g;
   // `from .mod import a`, `from .. import b`, `from pkg.mod import (c`, `import x, y.z as w`.
   const importPattern =
     /^[ \t]*(?:from[ \t]+(\.+(?:[A-Za-z_][\w.]*)?|[A-Za-z_][\w.]*)[ \t]+import[ \t]+([^\n#]*)|import[ \t]+([^\n#]+))/gm;
 
-  for (const match of content.matchAll(symbolPattern)) {
-    const name = match[3];
-    if (!name || match.index === undefined) {
-      continue;
+  // Regular expressions, not a parser: calls inside f-strings are missed, a backslash-continued
+  // import keeps its first line only, and a name is matched to a symbol by resolveReferenceTarget.
+  const { masked, continued } = maskPythonLiterals(content);
+  const owners: Array<{ indent: number; symbol: LocalCodeOverlaySymbol }> = [];
+  // A def whose signature is still open: its defaults and annotations belong to the enclosing symbol.
+  let opening: { indent: number; symbol: LocalCodeOverlaySymbol } | undefined;
+  let depth = 0;
+  masked.split("\n").forEach((text, index) => {
+    // A line inside brackets or a string continues a statement: its indent says nothing about the block.
+    const statement = depth === 0 && !continued.has(index);
+    const definition = statement ? symbolPattern.exec(text) : null;
+    if (statement && text.trim()) {
+      const indent = text.length - text.trimStart().length;
+      while (owners.length && owners[owners.length - 1].indent >= indent) owners.pop();
     }
-    const indent = match[1] ?? "";
-    const keyword = match[2] ?? "";
-    const kind =
-      indent.length > 0 && keyword.includes("def")
-        ? "method"
-        : keyword === "class"
-          ? "class"
-          : "function";
-    const line = lineNumberFromIndex(content, match.index);
-    const qualifiedName = name;
-    symbols.push({
-      name,
-      kind,
-      filePath,
-      line,
-      qualifiedName,
-      localKey: buildSymbolKey(filePath, qualifiedName, kind),
-      exported: /^[A-Z]/.test(name),
-      defaultExport: false,
-    });
-  }
+    const enclosing = owners[owners.length - 1]?.symbol;
+    let own: LocalCodeOverlaySymbol | undefined;
+    // Calls before the signature's colon (defaults, bases) belong to the enclosing symbol; a body
+    // written on the same line belongs to the symbol itself.
+    let bodyStart = text.length;
+    if (definition) {
+      const name = definition[3];
+      const kind =
+        definition[2] === "class" ? "class" : enclosing?.kind === "class" ? "method" : "function";
+      // Qualified by its owners, so two classes of one file can each have a `run`.
+      const qualifiedName = enclosing ? `${enclosing.qualifiedName}.${name}` : name;
+      own = {
+        name,
+        kind,
+        filePath,
+        line: index + 1,
+        qualifiedName,
+        localKey: buildSymbolKey(filePath, qualifiedName, kind),
+        exported: /^[A-Z]/.test(name),
+        defaultExport: false,
+      };
+      symbols.push(own);
+      let level = 0;
+      for (let at = definition[0].length; at < text.length; at += 1) {
+        if ("([{".includes(text[at])) level += 1;
+        else if (")]}".includes(text[at])) level -= 1;
+        else if (text[at] === ":" && level === 0) {
+          bodyStart = at;
+          break;
+        }
+      }
+    }
+    for (const match of text.matchAll(callPattern)) {
+      const from = own && (match.index ?? 0) > bodyStart ? own : enclosing;
+      if (!from || PYTHON_KEYWORDS.has(match[1])) continue;
+      references.push({
+        filePath,
+        from: from.localKey,
+        name: match[1],
+        kind: "CALLS",
+        line: index + 1,
+        confidence: 0.7,
+      });
+    }
+    if (own && definition) opening = { indent: definition[1].length, symbol: own };
+    for (const char of text) {
+      if ("([{".includes(char)) depth += 1;
+      else if (")]}".includes(char)) depth = Math.max(0, depth - 1);
+    }
+    if (opening && depth === 0) {
+      owners.push(opening);
+      opening = undefined;
+    }
+  });
 
   const identifier = /^[A-Za-z_]\w*$/;
-  const names = (list: string): string[] =>
+  /** `a as b, c` gives [imported name, local name] pairs. */
+  const names = (list: string): Array<[string, string]> =>
     list
       .replace(/[()\\]/g, " ")
       .split(",")
-      .map(
-        (item) =>
-          item
-            .trim()
-            .split(/\s+as\s+/)[0]
-            ?.trim() ?? ""
-      )
-      .filter(Boolean);
-  for (const match of content.matchAll(importPattern)) {
+      .map((item) => item.trim().split(/\s+as\s+/))
+      .filter((parts) => parts[0])
+      .map((parts): [string, string] => [parts[0].trim(), (parts[1] ?? parts[0]).trim()]);
+  // On the masked text: an import quoted in a docstring is not one, and a bracket in a comment
+  // does not close the list.
+  for (const match of masked.matchAll(importPattern)) {
     if (match.index === undefined) {
       continue;
     }
-    const line = lineNumberFromIndex(content, match.index);
-    const specifiers = new Set<string>();
+    const line = lineNumberFromIndex(masked, match.index);
+    // Submodules first: resolveReferenceTarget takes the first import that binds the name and skips a
+    // specifier that names no file, so `from pkg import mod` reaches mod.py before pkg itself.
+    const specifiers = new Map<string, LocalCodeOverlayImportBinding[]>();
+    const bind = (specifier: string, binding?: LocalCodeOverlayImportBinding): void => {
+      const bindings = specifiers.get(specifier) ?? [];
+      if (binding) bindings.push(binding);
+      specifiers.set(specifier, bindings);
+    };
     if (match[1]) {
       const module = match[1];
       const dotsOnly = /^\.+$/.test(module);
-      if (!dotsOnly) specifiers.add(module);
-      // An imported name may be a submodule (`from . import views`); one that is not stays unresolved.
-      for (const name of names(match[2] ?? "")) {
-        if (identifier.test(name))
-          specifiers.add(dotsOnly ? `${module}${name}` : `${module}.${name}`);
+      // `from x import (` continues to the closing bracket: the names bind there, one per line.
+      let list = match[2] ?? "";
+      if (list.includes("(") && !list.includes(")")) {
+        const from = match.index + match[0].length;
+        const close = masked.indexOf(")", from);
+        list += masked.slice(from, close === -1 ? from : close);
       }
-      if (dotsOnly && specifiers.size === 0) specifiers.add(module);
+      const imported = names(list).filter(([name]) => identifier.test(name));
+      // An imported name may be a submodule (`from . import views`); one that is not stays unresolved.
+      for (const [name, localName] of imported) {
+        bind(dotsOnly ? `${module}${name}` : `${module}.${name}`, {
+          localName,
+          importedName: name,
+          kind: "namespace",
+        });
+      }
+      if (!dotsOnly) {
+        bind(module);
+        for (const [name, localName] of imported)
+          bind(module, { localName, importedName: name, kind: "named" });
+      } else if (specifiers.size === 0) bind(module);
     } else if (match[3]) {
-      for (const name of names(match[3])) {
-        if (/^[A-Za-z_][\w.]*$/.test(name)) specifiers.add(name);
+      for (const [name, localName] of names(match[3])) {
+        if (!/^[A-Za-z_][\w.]*$/.test(name)) continue;
+        // `import a.b` binds `a`, which may stand for several modules: only an alias or a single name is bound.
+        bind(
+          name,
+          localName !== name || identifier.test(name)
+            ? { localName, importedName: name, kind: "namespace" }
+            : undefined
+        );
       }
     }
-    for (const specifier of specifiers) {
-      imports.push({ filePath, specifier, line });
+    for (const [specifier, bindings] of specifiers) {
+      imports.push({ filePath, specifier, line, ...(bindings.length ? { bindings } : {}) });
     }
   }
 
-  return { symbols, imports, references: [], edges: [] };
+  return { symbols, imports, references, edges: [] };
 }
 
 function extractGo(content: string, filePath: string): ExtractedLocalCode {
@@ -2267,11 +2373,20 @@ function resolveReferenceTarget(
   const source = index.symbolsByKey.get(reference.from);
   const sameFile = index.symbolsByFile.get(reference.filePath) ?? [];
 
-  if (root === "this" && source) {
-    const owner = source.qualifiedName.split(".").slice(0, -1).join(".");
-    const method = sameFile.find(
-      (symbol) => symbol.name === member && symbol.qualifiedName.startsWith(`${owner}.`)
-    );
+  // `this.m()`, and Python's `self.m()` and `cls.m()`: the method of the caller's own class first.
+  if ((root === "this" || root === "self" || root === "cls") && source) {
+    const owners = source.qualifiedName.split(".").slice(0, -1);
+    const owner = owners.join(".");
+    // The nearest owner that has the member (Python qualifies a nested def by its owners, so from a
+    // function nested in a method that is the class), before a member nested deeper.
+    const method =
+      owners
+        .map((_, at) => `${owners.slice(0, owners.length - at).join(".")}.${member}`)
+        .map((qualified) => sameFile.find((symbol) => symbol.qualifiedName === qualified))
+        .find(Boolean) ??
+      sameFile.find(
+        (symbol) => symbol.name === member && symbol.qualifiedName.startsWith(`${owner}.`)
+      );
     if (method) return { key: method.localKey, confidence: reference.confidence };
   }
 
@@ -2294,7 +2409,10 @@ function resolveReferenceTarget(
     if (!targetFile) continue;
     const targetName =
       binding.kind === "namespace"
-        ? member
+        ? // Called by its own name, a Python `from . import name` was a name of the package, not a module.
+          !reference.name.includes(".") && binding.importedName !== "*"
+          ? binding.importedName
+          : member
         : binding.importedName === "default"
           ? member === root
             ? root
@@ -2399,7 +2517,7 @@ function resolveLocalGraphEdges(
       filePath: reference.filePath,
       line: reference.line,
       confidence: target.confidence,
-      source: "typescript-compiler-api",
+      source: /\.pyi?$/.test(reference.filePath) ? "language-parser" : "typescript-compiler-api",
       evidence: { filePath: reference.filePath, line: reference.line },
     });
   }

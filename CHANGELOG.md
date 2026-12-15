@@ -2,6 +2,27 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.7
+
+What a reviewer needs, from what the repository already holds (sprints of 2026-12-15, after a study of pull requests that merged in minutes with nobody reading them):
+
+- `verdict --markdown` prints a reviewer block for a pull request: the verdict and what is missing for `verified`, the checks recorded for this tree, the findings of the separate review (most severe first, 10 at most), the last collaboration guard when it was not clear, and the changed symbols that files outside the diff call, with file and line. No model is called. It posts nothing: pipe it to `gh pr comment <number> --body-file -`. The repository root is written `.` and the home directory `~`.
+- The collaboration guard keeps up to 20 of its conflicts (resource, reason, recommended action) in `lastGuard.conflicts` of `.snipara/collaboration/session.json`. The hooks discard the guard's output, so only a decision and a count were left.
+- The local code graph has Python calls. `CALLS` edges are extracted for `.py` and `.pyi` files (0 before), a Python symbol keeps its own line and kind (every top-level function after a blank line was a "method" one line too high), symbols are qualified by their owners (`Ledger.post`), and imports carry their bindings, parenthesised lists included. It is still regular expressions, not a parser: calls inside f-strings are missed. Existing overlays are rebuilt (extractor version 5).
+
+Review cost:
+
+- `review` and `verdict` compare with the nearest of the remote default branch, `origin/main`, `origin/master` and `origin/dev` (the one `HEAD` is fewest commits ahead of), instead of the remote default branch alone. A branch cut from `dev` while the default branch is `main` was reviewed together with everything `dev` held ahead of `main`.
+- `review` does not run the reviewer when a check recorded for this tree failed (exit 3, no receipt; `--force` reviews it as it is), nor on an empty diff (a passing receipt with reviewer `none (empty diff)`).
+- The reviewer brief says to start from the diff, to open another file only to settle a suspicion the diff raises, and not to redo the recorded checks.
+
+Login:
+
+- `login`, and `init` without a key, no longer fail with a 404 when no `--api-url` is given: the device flow is sent to the web origin that matches the API URL (`SNIPARA_DASHBOARD_URL` or `SNIPARA_WEB_URL` still win).
+- After a login, a `server_url` that is not a public address is refused and the API origin is saved instead. The configuration could hold a private container address.
+- The device URL is opened without a shell, and only when it is `http` or `https`.
+- `SNIPARA_COMPANION_NPM_TIMEOUT_MS` (100 to 30000 ms, default 1800) raises the cap of the npm version probe.
+
 ## 9.4.6
 
 Collaboration guard, from a managed workflow that blocked its own push (dogfood, 2026-12-04):

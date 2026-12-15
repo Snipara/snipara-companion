@@ -544,7 +544,7 @@ test("semantic overlay explains contracts, architecture roles, and dependency cr
   const contract = manifest.symbols.find((symbol) => symbol.name === "SessionContract");
   const repository = manifest.symbols.find((symbol) => symbol.name === "SessionRepository");
 
-  assert.equal(manifest.extractorVersion, 4);
+  assert.equal(manifest.extractorVersion, 5);
   assert.equal(contract.exported, true);
   assert.equal(repository.exported, true);
   assert.equal(manifest.semantic.version, "snipara.semantic.v1");
@@ -1424,14 +1424,24 @@ test("an unknown hybrid risk card shows the score the local overlay measured", (
       sourceSelection: { selected: "hybrid_graph", reason: "working_tree_dirty" },
       result: {
         changed_files: ["src/helper.ts"],
-        risk: { level: "unknown", status: "incomplete", score: null, reasons: ["hosted_coverage_incomplete"],
-          factors: [{ code: "missing_tests" }], sourceScores: { local_overlay: 74, hosted_graph: null } },
+        risk: {
+          level: "unknown",
+          status: "incomplete",
+          score: null,
+          reasons: ["hosted_coverage_incomplete"],
+          factors: [{ code: "missing_tests" }],
+          sourceScores: { local_overlay: 74, hosted_graph: null },
+        },
       },
     },
     { repoRoot: repo, detailPath: ".snipara/code-impact/latest.json" }
   );
-  assert.deepEqual(card.risk, { level: "unknown", score: null, reasons: ["hosted_coverage_incomplete", "missing_tests"],
-    sourceScores: { local_overlay: 74, hosted_graph: null } });
+  assert.deepEqual(card.risk, {
+    level: "unknown",
+    score: null,
+    reasons: ["hosted_coverage_incomplete", "missing_tests"],
+    sourceScores: { local_overlay: 74, hosted_graph: null },
+  });
 });
 
 test("the file cap drops the files farthest from the target, not the target's neighbours", () => {
@@ -1601,6 +1611,133 @@ test("local impact resolves tsconfig path aliases and Python imports", () => {
     "apps/api/src/services/__init__.py",
     "apps/api/src/worker.py",
   ]);
+});
+
+test("Python symbols keep their own line and kind, and calls become edges", () => {
+  const repo = makeTempRepo();
+  const api = path.join(repo, "apps", "api");
+  fs.mkdirSync(path.join(api, "src", "services"), { recursive: true });
+  fs.writeFileSync(path.join(api, "src", "__init__.py"), "");
+  fs.writeFileSync(path.join(api, "src", "services", "__init__.py"), "def make():\n    return 1\n");
+  fs.writeFileSync(
+    path.join(api, "src", "services", "billing.py"),
+    [
+      '"""Billing. charge() is described here, not called."""',
+      "",
+      "",
+      "def charge(",
+      "    amount,",
+      '    currency="EUR",',
+      "):",
+      "    return _round(amount)",
+      "",
+      "",
+      "def _round(value):",
+      "    return round(value)",
+      "",
+      "",
+      "class Ledger:",
+      "    def post(self, amount):",
+      "        return self.total(amount)",
+      "",
+      "    def total(self, amount):",
+      '        """Not a call: _round(amount)."""',
+      "        return charge(amount)",
+      "",
+      "",
+      "class Audit:",
+      "    def post(self):",
+      "        return self.total()",
+      "",
+      "    def total(self):",
+      "        return 0",
+      "",
+      // A string that closes at the left margin, then one carried over a line end by a backslash:
+      // neither ends `report`, and `self` in a nested function is still the class.
+      "    def report(self):",
+      '        text = """',
+      "closed at the left margin",
+      '""".strip()',
+      "        def later():",
+      "            return self.total()",
+      "        label = 'two \\",
+      "lines'",
+      "        return later() or charge(label + text)",
+      "",
+    ].join("\n")
+  );
+  // A name of the package itself, under an alias, called from a body written on the def line.
+  fs.writeFileSync(
+    path.join(api, "src", "services", "jobs.py"),
+    ["from . import make as build", "", "", "def start(): return build()", ""].join("\n")
+  );
+  fs.writeFileSync(
+    path.join(api, "src", "worker.py"),
+    [
+      "from src.services.billing import (",
+      "    _round,  # (a bracket in a comment does not close the list)",
+      "    charge as bill,",
+      ")",
+      "from .services import billing",
+      "",
+      "",
+      "def run(",
+      "    amount=bill(0),",
+      "):",
+      "    # charge(0) in a comment is not a call",
+      "    def helper():",
+      "        return billing.charge(2)",
+      "",
+      "    if (bill(1) and helper()):",
+      "        return ', '.join(_round(amount))",
+      "",
+    ].join("\n")
+  );
+
+  const manifest = buildLocalCodeOverlay({ cwd: repo, mode: "working_tree" });
+  const python = manifest.symbols.filter((symbol) => symbol.filePath.endsWith(".py"));
+  assert.deepEqual(
+    python.map((symbol) => `${symbol.kind} ${symbol.qualifiedName} ${symbol.line}`).sort(),
+    [
+      "class Audit 24",
+      "class Ledger 15",
+      "function Audit.report.later 35",
+      "function _round 11",
+      "function charge 4",
+      "function make 1",
+      "function run 8",
+      "function run.helper 12",
+      "function start 4",
+      "method Audit.post 25",
+      "method Audit.report 31",
+      "method Audit.total 28",
+      "method Ledger.post 16",
+      "method Ledger.total 19",
+    ]
+  );
+  const names = new Map(manifest.symbols.map((symbol) => [symbol.localKey, symbol.qualifiedName]));
+  const calls = manifest.edges.filter(
+    (edge) => edge.kind === "CALLS" && edge.filePath.endsWith(".py")
+  );
+  assert.ok(calls.every((edge) => edge.source === "language-parser"));
+  // One call per line: two calls to one symbol on one line would merge into a single edge.
+  assert.deepEqual(
+    calls.map((edge) => `${names.get(edge.from)} -> ${names.get(edge.to)} :${edge.line}`).sort(),
+    [
+      "Audit.post -> Audit.total :26",
+      "Audit.report -> Audit.report.later :39",
+      "Audit.report -> charge :39",
+      "Audit.report.later -> Audit.total :36",
+      "Ledger.post -> Ledger.total :17",
+      "Ledger.total -> charge :21",
+      "charge -> _round :8",
+      "run -> _round :16",
+      "run -> charge :15",
+      "run -> run.helper :15",
+      "run.helper -> charge :13",
+      "start -> make :4",
+    ]
+  );
 });
 
 function writeFileIn(repo, relativePath, content = "export const value = 1;\n") {

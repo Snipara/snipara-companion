@@ -289,6 +289,8 @@ export interface CollaborationLocalState {
     action: string;
     resources: CollaborationResource[];
     conflictCount: number;
+    /** The first conflicts as found: the Git hooks discard the guard's output, so this is where they stay readable. */
+    conflicts: CollaborationConflict[];
   };
 }
 
@@ -845,6 +847,7 @@ export async function collaborationGuardCommand(
       action,
       resources: evaluation.resources,
       conflictCount: evaluation.conflicts.length,
+      conflicts: evaluation.conflicts.slice(0, LAST_GUARD_CONFLICT_LIMIT),
     };
     state.files = mergeStrings(state.files, files);
     state.resources = mergeResources(state.resources, evaluation.resources);
@@ -3174,6 +3177,9 @@ function invalidateReviewOnlyAcknowledgements(
   );
 }
 
+/** A state file is read on every hook: keep the stored findings bounded, `conflictCount` has the total. */
+const LAST_GUARD_CONFLICT_LIMIT = 20;
+
 function normalizeLastGuard(value: unknown): CollaborationLocalState["lastGuard"] | undefined {
   const parsed = value as CollaborationLocalState["lastGuard"] | undefined;
   if (!parsed || !parsed.decision || !parsed.checkedAt) {
@@ -3186,6 +3192,9 @@ function normalizeLastGuard(value: unknown): CollaborationLocalState["lastGuard"
     action: parsed.action,
     resources: normalizeResources(parsed.resources),
     conflictCount: Number.isFinite(parsed.conflictCount) ? parsed.conflictCount : 0,
+    conflicts: (Array.isArray(parsed.conflicts) ? parsed.conflicts : [])
+      .filter((conflict) => conflict && typeof conflict.reason === "string" && conflict.resource)
+      .slice(0, LAST_GUARD_CONFLICT_LIMIT),
   };
 }
 

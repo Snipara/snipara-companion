@@ -83,6 +83,7 @@ test("brief carries the task, the checks and a bounded diff, and asks for findin
     memories: ["Loopback only by address."],
   });
   assert.match(brief, /You did not write it/);
+  assert.match(brief, /Start from the diff\. .* do not survey the repository/);
   assert.match(brief, /"findings"/);
   assert.match(brief, /## Task\nAdd the second line/);
   assert.match(brief, /- sandbox:unit: passed/);
@@ -288,7 +289,7 @@ const runReview = async (dir, options = {}) => {
 const verdictJson = async (dir) =>
   JSON.parse((await quiet(() => verdictCommand({ cwd: dir, json: true })))[1]);
 
-test("default base prefers origin/HEAD and uses first parent when merged, never stale local main", async (t) => {
+test("default base uses first parent when merged, takes the first candidate on a tie, never stale local main", async (t) => {
   const { dir, git } = repo(t);
   git("checkout", "-qb", "feature");
   fs.appendFileSync(path.join(dir, "a.txt"), "three\n");
@@ -309,6 +310,55 @@ test("default base prefers origin/HEAD and uses first parent when merged, never 
   assert.match((await runReview(dir)).receipt.baseRef, /origin\/main.*HEAD already contained/);
   git("update-ref", "-d", "refs/remotes/origin/main");
   assert.match((await runReview(dir)).receipt.baseRef, /origin\/dev/);
+});
+
+test("default base is the nearest integration branch, not a default branch that lags behind it", async (t) => {
+  const { dir, git } = repo(t);
+  // main stays on the first commit; dev already holds the second one, merged by someone else.
+  git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD^1").trim());
+  git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  const dev = git("rev-parse", "HEAD").trim();
+  git("update-ref", "refs/remotes/origin/dev", dev);
+  git("checkout", "-qb", "feature");
+  fs.writeFileSync(path.join(dir, "b.txt"), "mine\n");
+  git("add", ".");
+  git("commit", "-qm", "my change");
+  const { receipt } = await runReview(dir);
+  assert.equal(receipt.base, dev);
+  assert.equal(receipt.baseRef, "origin/dev");
+  assert.deepEqual(receipt.coveredFiles, ["b.txt"]);
+  await quiet(() => recordCheckCommand({ cwd: dir, name: "unit", ok: true }));
+  assert.equal((await verdictJson(dir)).state, "verified");
+  // A dev that is behind main is not nearer: main stays the base.
+  git("update-ref", "refs/remotes/origin/dev", git("rev-parse", "HEAD~2").trim());
+  git("update-ref", "refs/remotes/origin/main", dev);
+  assert.equal((await runReview(dir)).receipt.baseRef, "origin/main");
+});
+
+test("no reviewer is run on a tree whose check failed, nor on an empty diff", async (t) => {
+  const { dir, git } = repo(t);
+  git("update-ref", "refs/remotes/origin/main", git("rev-parse", "HEAD^1").trim());
+  const state = gitState(dir);
+  const ran = path.join(dir, "..", `ran-${path.basename(dir)}.txt`);
+  t.after(() => fs.rmSync(ran, { force: true }));
+  const reviewer = `cat >/dev/null; echo x >> '${ran}'; echo '{"findings":[]}'`;
+  await quiet(() => recordCheckCommand({ cwd: dir, name: "unit", ok: false }));
+  const [refused, why] = await quiet(() => reviewCommand({ cwd: dir, reviewer }));
+  assert.equal(refused, 3);
+  assert.match(why, /Not reviewed: unit failed on this tree/);
+  assert.equal(fs.existsSync(ran), false);
+  assert.equal(readReviewReceipt(dir, state.tree), null);
+
+  const [empty, out] = await quiet(() =>
+    reviewCommand({ cwd: dir, reviewer, force: true, base: "HEAD" })
+  );
+  assert.equal(empty, 0);
+  assert.match(out, /reviewer none \(empty diff\)/);
+  assert.equal(fs.existsSync(ran), false);
+
+  const [forced] = await quiet(() => reviewCommand({ cwd: dir, reviewer, force: true }));
+  assert.equal(forced, 0);
+  assert.equal(fs.readFileSync(ran, "utf8"), "x\n");
 });
 
 test("cut diffs report partial, bound the limit, and cover only complete file sections", async (t) => {

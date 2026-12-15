@@ -670,6 +670,49 @@ test("collaboration release --claimed-for releases only the leases claimed with 
   assert.equal(none.status, 0, none.stderr || none.stdout);
 });
 
+test("a stored guard keeps at most 20 well-formed conflicts, and an older state file has none", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-collaboration-last-guard-"));
+  const statePath = getCollaborationStatePath(dir);
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  const guard = {
+    decision: "REVIEW_REQUIRED",
+    severity: "WARNING",
+    checkedAt: "2026-12-15T10:42:01.627Z",
+    action: "pre-push",
+    resources: [],
+    conflictCount: 27,
+  };
+  const conflict = (index) => ({
+    code: "sibling_worktree_overlap",
+    decision: "REVIEW_REQUIRED",
+    severity: "WARNING",
+    resource: { kind: "FILE", id: `src/file-${index}.ts` },
+    conflictingActor: { actorId: "agent_2", actorType: "AGENT" },
+    reason: `src/file-${index}.ts overlaps another worktree`,
+    recommendedAction: "Coordinate before continuing.",
+  });
+  const write = (lastGuard) =>
+    fs.writeFileSync(statePath, JSON.stringify({ ...createEmptyCollaborationState(), lastGuard }));
+
+  // Written before conflicts were kept: the count is all there is.
+  write(guard);
+  assert.deepEqual(loadCollaborationState(dir).lastGuard.conflicts, []);
+
+  write({
+    ...guard,
+    conflicts: [
+      null,
+      "text",
+      { code: "no_reason" },
+      ...Array.from({ length: 25 }, (_, i) => conflict(i)),
+    ],
+  });
+  const stored = loadCollaborationState(dir).lastGuard;
+  assert.equal(stored.conflictCount, 27);
+  assert.equal(stored.conflicts.length, 20);
+  assert.equal(stored.conflicts[0].resource.id, "src/file-0.ts");
+});
+
 test("collaboration guard exits non-zero for hosted blocking conflicts", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-collaboration-guard-"));
   fs.writeFileSync(path.join(dir, "package.json"), "{}", "utf8");
@@ -701,7 +744,11 @@ test("collaboration guard exits non-zero for hosted blocking conflicts", () => {
   assert.equal(payload.actionCards[0].kind, "blocking_conflict");
   assert.equal(payload.actionCards[0].safeToAck, false);
   assert.equal(payload.state.lastGuard.decision, "BLOCKED");
-  assert.equal(loadCollaborationState(dir).lastGuard.conflictCount, 1);
+  const stored = loadCollaborationState(dir).lastGuard;
+  assert.equal(stored.conflictCount, 1);
+  // The hooks send the guard's output to /dev/null: the finding itself has to stay in the state file.
+  assert.deepEqual(stored.conflicts, payload.hosted.data.evaluation.conflicts);
+  assert.ok(stored.conflicts[0].reason && stored.conflicts[0].recommendedAction);
 });
 
 test("collaboration guard success is one line unless verbose", () => {
@@ -822,6 +869,7 @@ test("collaboration guard can acknowledge review-only release warnings", () => {
   assert.ok(payload.actionCards.some((card) => card.kind === "needs_handoff"));
   assert.equal(payload.state.lastGuard.decision, "REVIEW_REQUIRED");
   assert.equal(loadCollaborationState(dir).lastGuard.conflictCount, 2);
+  assert.equal(loadCollaborationState(dir).lastGuard.conflicts.length, 2);
   assert.equal(loadCollaborationState(dir).reviewOnlyAcknowledgements.length, 1);
 
   const hookRerun = runCli(

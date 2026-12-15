@@ -124,22 +124,30 @@ function defaultBase(cwd: string): { base: string; baseRef: string } {
   } catch {
     /* unset */
   }
-  for (const ref of [remoteHead, "origin/main", "origin/master", "origin/dev", "main", "master"]) {
+  const remotes = [...new Set([remoteHead, "origin/main", "origin/master", "origin/dev"])];
+  // The branch the work was cut from is the one HEAD is fewest commits ahead of. Against a default
+  // branch that lags behind the integration branch, the diff would hold everything merged there
+  // since: other people's changes, read and paid for as if they were this one. The first wins a tie.
+  let nearest: { ref: string; base: string; ahead: number } | undefined;
+  for (const ref of [...remotes, "main", "master"]) {
+    // Once a remote default exists, never substitute a stale local branch.
+    if (nearest && !remotes.includes(ref)) break;
     try {
       git(cwd, ["rev-parse", "--verify", `${ref}^{commit}`]);
+      const base = git(cwd, ["merge-base", "HEAD", ref]);
+      const ahead = Number(git(cwd, ["rev-list", "--count", `${base}..HEAD`]));
+      if (!nearest || ahead < nearest.ahead) nearest = { ref, base, ahead };
     } catch {
-      continue;
+      continue; // no such ref, or no history in common
     }
-    // Once a default exists, never substitute a stale local branch.
-    const base = git(cwd, ["merge-base", "HEAD", ref]);
-    return base === head
-      ? {
-          base: git(cwd, ["rev-parse", "HEAD^1"]),
-          baseRef: `${ref} (HEAD already contained; using HEAD^1)`,
-        }
-      : { base, baseRef: ref };
   }
-  return { base: git(cwd, ["rev-parse", "HEAD^1"]), baseRef: "HEAD^1" };
+  if (!nearest) return { base: git(cwd, ["rev-parse", "HEAD^1"]), baseRef: "HEAD^1" };
+  return nearest.base === head
+    ? {
+        base: git(cwd, ["rev-parse", "HEAD^1"]),
+        baseRef: `${nearest.ref} (HEAD already contained; using HEAD^1)`,
+      }
+    : { base: nearest.base, baseRef: nearest.ref };
 }
 
 function changedFiles(cwd: string, base: string, filters: string[] = []): string[] {
@@ -192,6 +200,7 @@ export function buildReviewBrief(input: {
     "You are the separate reviewer of a code change. You did not write it. You have read-only access: do not edit, run or install anything.",
     "Look for what would be wrong after this change is integrated: broken behaviour, a case the change misses, a test that no longer proves what it claims, a security or data problem, a contradiction with the task, and additions the task did not need.",
     "Do not praise and do not restate the diff. Report only findings you can point to in the diff. If you find nothing, return an empty list.",
+    "Start from the diff. Open another file only to confirm or rule out a suspicion the diff raises, and do not survey the repository. The checks listed below ran on this exact tree: do not redo what they cover.",
     'Answer with one JSON object and nothing else: {"findings": [{"severity": "blocker" | "major" | "minor", "file": "path", "line": 0, "summary": "one sentence"}]}',
     "blocker = must be fixed before integration; major = should be fixed; minor = worth a note.",
     "",
@@ -554,6 +563,7 @@ export async function reviewCommand(options: {
   reviewer?: string;
   timeoutSeconds?: number;
   memories?: string[];
+  force?: boolean;
   json?: boolean;
   cwd?: string;
 }): Promise<number> {
@@ -574,7 +584,22 @@ export async function reviewCommand(options: {
   ];
   const files = changedFiles(cwd, base, filters);
   const task = options.task?.trim() || git(cwd, ["log", "-1", "--format=%s%n%n%b"]);
-  const reviewer = resolveReviewer(options.reviewer);
+  const checks = readCheckReceipts(cwd).filter(
+    (check) => check.tree === state.tree && !check.dirty
+  );
+  // Cheap first: a check costs no model. The fix will change the tree, and the files it touches
+  // would have to be reviewed again.
+  const failed = checks.filter((check) => !check.ok).map((check) => check.name);
+  if (failed.length && !options.force) {
+    console.error(
+      `Not reviewed: ${failed.join(", ")} failed on this tree. Fix that first, then review the commit that passes; --force reviews it as it is.`
+    );
+    return 3;
+  }
+  // Nothing changed against the base: there is nothing to pay a reviewer for.
+  const reviewer = files.length
+    ? resolveReviewer(options.reviewer)
+    : { label: "none (empty diff)", readOnly: true, run: () => '{"findings":[]}' };
   if (!reviewer) {
     console.error(
       "No reviewer available: install another coding client (codex or claude), or set SNIPARA_REVIEW_COMMAND to a command that reads the brief on stdin and prints its findings as JSON."
@@ -596,7 +621,7 @@ export async function reviewCommand(options: {
     stat: git(cwd, ["diff", "--stat", `${base}..HEAD`, "--", ...filters]),
     maxDiffChars,
     diff,
-    checks: readCheckReceipts(cwd).filter((check) => check.tree === state.tree && !check.dirty),
+    checks,
     memories: options.memories,
   });
   let answer = "";
@@ -705,7 +730,7 @@ export function recordCheckCommand(options: {
   return 0;
 }
 
-function repositoryVerdict(cwd: string): CommitVerdict {
+export function repositoryVerdict(cwd: string): CommitVerdict {
   const state = gitState(cwd, { untracked: true });
   const selectedBase = defaultBase(cwd);
   const files = changedFiles(cwd, selectedBase.base);
@@ -764,12 +789,15 @@ export function staleReceiptStatus(
 export function verdictCommand(options: {
   require?: string;
   json?: boolean;
+  /** Prints the verdict in another form (the reviewer block); passed in, so this module does not load the code graph. */
+  format?: (verdict: CommitVerdict, cwd: string) => string;
   cwd?: string;
 }): number {
   const cwd = options.cwd ?? process.cwd();
   const state = gitState(cwd, { untracked: true });
   const verdict = repositoryVerdict(cwd);
-  if (options.json) console.log(JSON.stringify({ commit: state.commit, ...verdict }, null, 2));
+  if (options.format) console.log(options.format(verdict, cwd));
+  else if (options.json) console.log(JSON.stringify({ commit: state.commit, ...verdict }, null, 2));
   else {
     console.log(`verdict: ${verdict.state.replace("_", " ")}; commit ${state.commit.slice(0, 12)}`);
     console.log(
