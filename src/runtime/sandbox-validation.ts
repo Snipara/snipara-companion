@@ -1,11 +1,12 @@
 /** Public Sandbox CLI adapter. No account, provider credentials or local fallback. */
 import { execFileSync, spawn } from "node:child_process";
 import { gitState, CHECK_RECEIPT_SCHEMA } from "../commands/review";
-import { expectedSandboxScope } from "./sandbox-identity";
+import { expectedSandboxScope, sandboxPath, sandboxScopeIdentity } from "./sandbox-identity";
 import { managedValidationScope } from "../contracts/project-intelligence";
 import {
   resolveManagedToolchain,
   managedToolchainEnvironment,
+  checkCoordinationDirectory,
   managedCoordinationRoot,
   assertManagedToolchainCompatibility,
   ManagedToolchainError,
@@ -147,7 +148,7 @@ export async function invokeSandboxValidation(
           ...options,
           scope: options.scope ?? managedValidationScope(inspection.request_sha256),
           store: options.store ?? path.join(root, ".snipara", "validation"),
-          coordinationRoot: action === "run" ? root : undefined,
+          coordinationRoot: ["run", "gate"].includes(action) ? root : undefined,
         };
       } else if (["status", "cancel"].includes(action)) {
         const root = managedCoordinationRoot(
@@ -191,8 +192,9 @@ export async function invokeSandboxValidation(
     };
   }
   if (
-    ((options.noReuse || options.coordinationRoot !== undefined) &&
-      (action !== "run" || !options.scope?.trim())) ||
+    (options.noReuse && (action !== "run" || !options.scope?.trim())) ||
+    (options.coordinationRoot !== undefined &&
+      (!["run", "gate"].includes(action) || !options.scope?.trim())) ||
     (action === "run" && options.scope !== undefined && !options.scope.trim())
   ) {
     return {
@@ -202,7 +204,7 @@ export async function invokeSandboxValidation(
         stage: "adapter_input",
         reason_code: "explicit_scope_required",
         reason:
-          "Coordinated run controls require validation run with an explicit workflow or lot scope.",
+          "Use --coordination-root on gate or run and --no-reuse only on run with an explicit scope.",
       },
     };
   }
@@ -475,10 +477,10 @@ export async function invokeSandboxValidation(
     )
       throw new Error("Invalid validation reuse metadata");
     const schema = result.schema_version === "snipara.sandbox.validation.v1";
-    const identity =
-      ["gate", "choose"].includes(action) &&
-      typeof result.scope_sha256 === "string" &&
-      result.scope_sha256 === expectedSandboxScope(options.request!, options.scope!);
+    const binding = ["gate", "choose"].includes(action)
+      ? sandboxScopeIdentity(options.request!, options.scope!)
+      : undefined;
+    const identity = binding && result.scope_sha256 === binding.sha256;
     const ready = result.readiness as Record<string, unknown> | undefined;
     const choice = result.choice as Record<string, unknown> | undefined;
     const valid =
@@ -538,11 +540,47 @@ export async function invokeSandboxValidation(
                   ].includes(String(result.status)) &&
                   typeof result.cleanup_complete === "boolean";
     if (!valid) throw new Error("Unsupported Sandbox response schema");
+    if (action === "gate" && binding && result.status === "sandbox_ready") {
+      try {
+        const root =
+          options.coordinationRoot === undefined ? undefined : sandboxPath(options.coordinationRoot);
+        const store = sandboxPath(options.store ?? ".snipara/validation");
+        if (
+          root &&
+          (!sandboxPath(options.request!).startsWith(root + path.sep) || !store.startsWith(root + path.sep))
+        )
+          throw new Error("Request or store outside coordination root");
+        // Sandbox creates missing directories but refuses links at any depth.
+        let parent = path.parse(store).root;
+        for (const part of store.slice(parent.length).split(path.sep)) {
+          const child = path.join(parent, part);
+          const entry = fs.lstatSync(child, { throwIfNoEntry: false });
+          if (!entry) break;
+          if (!entry.isDirectory()) throw new Error("Invalid evidence directory");
+          parent = child;
+        }
+        fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
+        checkCoordinationDirectory(binding.workspace, root);
+      } catch {
+        return {
+          exitCode: 2,
+          result: {
+            status: "validation_reuse_needs_review",
+            stage: "coordination_preflight",
+            reason_code: "coordination_unavailable",
+            reason: "Select a writable --coordination-root containing the request, workspace and --store with private, owned reuse state.",
+            scope_sha256: binding.sha256,
+            execution_authorized_by_gate: false,
+            sandbox_used: false,
+          },
+        };
+      }
+    }
     const failed =
       result.status === "needs_user_choice" ||
       (action === "verify" && result.valid !== true) ||
       (action === "diagnose" && result.ready !== true) ||
-      (action === "run" && (result.status !== "passed" || result.cleanup_complete !== true)) ||
+      (action === "run" && !validVerifiedReceipt(result, String(result.run_id))) ||
       (scoped && workReuse?.state === "needs_review");
     if (
       action === "run" &&
@@ -551,9 +589,7 @@ export async function invokeSandboxValidation(
       candidate &&
       workspace &&
       !candidate.dirty &&
-      workReuse?.state !== "reused" &&
-      result.exit_code === 0 &&
-      result.backend === "docker"
+      workReuse?.state !== "reused"
     ) {
       try {
         const after = gitState(workspace, { untracked: true });

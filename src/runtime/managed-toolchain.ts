@@ -260,6 +260,20 @@ export function inspectManagedToolchain(
   }
 }
 
+/** Inspect the directory Sandbox would lock, without creating any state. */
+export function checkCoordinationDirectory(workspace: string, explicit?: string): void {
+  let directory = managedCoordinationRoot(workspace, explicit, {}, workspace);
+  if ((explicit && directory !== explicit) || fs.realpathSync(workspace) !== workspace)
+    throw new Error("Invalid coordination path");
+  for (const name of [".snipara", "validation-reuse"]) {
+    const child = path.join(directory, name);
+    if (!fs.lstatSync(child, { throwIfNoEntry: false })) break;
+    ownedDirectory(child, name === "validation-reuse");
+    directory = child;
+  }
+  fs.accessSync(directory, fs.constants.W_OK | fs.constants.X_OK);
+}
+
 /** An operator setting wins; otherwise use the actual current workspace's Git root. */
 export function managedCoordinationRoot(
   requestWorkspace: string,

@@ -24,12 +24,14 @@ test('unknown runtime response is fail-closed without host fallback', async t =>
 test('provider credentials are excluded from the runtime subprocess', async t => {
   const folder=fs.mkdtempSync(path.join(os.tmpdir(),'sandbox-adapter-'));
   t.after(()=>fs.rmSync(folder,{recursive:true,force:true}));
+  const request = scopeRequest(folder);
+  fs.writeFileSync(request, JSON.stringify({ ...vectors.cases[0].request, workspace: folder }));
   const executable=path.join(folder,'runtime');
-  fs.writeFileSync(executable,`#!${process.execPath}\nconsole.log(JSON.stringify({status:'sandbox_ready',scope_sha256:'${vectors.cases[0].sha256}',sandbox_used:false,execution_authorized_by_gate:false,readiness:{schema_version:'snipara.sandbox.validation.v1',ready:true,backend:'docker',image_id:'sha256:synthetic'},providerKeyPresent:!!process.env.OPENAI_API_KEY}));\n`,{mode:0o755});
+  fs.writeFileSync(executable,`#!${process.execPath}\nconsole.log(JSON.stringify({status:'sandbox_ready',scope_sha256:'${expectedSandboxScope(request,'lot')}',sandbox_used:false,execution_authorized_by_gate:false,readiness:{schema_version:'snipara.sandbox.validation.v1',ready:true,backend:'docker',image_id:'sha256:synthetic'},providerKeyPresent:!!process.env.OPENAI_API_KEY}));\n`,{mode:0o755});
   const previous=process.env.OPENAI_API_KEY;
   process.env.OPENAI_API_KEY='synthetic-never-forward';
   try {
-    const result=await invokeSandboxValidation('gate',{sandboxCommand:executable,request:scopeRequest(folder),scope:'lot'});
+    const result=await invokeSandboxValidation('gate',{sandboxCommand:executable,request,scope:'lot'});
     assert.equal(result.exitCode,0);
     assert.equal(result.result.providerKeyPresent,false);
   } finally {

@@ -12,7 +12,7 @@ const { expectedSandboxScope } = loadSource(
   path.resolve(__dirname, "../src/runtime/sandbox-identity.ts")
 );
 
-function fixture(t, { help = "Options: --scope --no-reuse", run } = {}) {
+function fixture(t, { help = "Options: --scope --no-reuse", run, overrides } = {}) {
   const folder = fs.mkdtempSync(path.join(os.tmpdir(), "companion reuse quotes' $-"));
   t.after(() => fs.rmSync(folder, { recursive: true, force: true }));
   const request = path.join(folder, 'request "quoted".json');
@@ -29,6 +29,7 @@ function fixture(t, { help = "Options: --scope --no-reuse", run } = {}) {
     cleanup_complete: true,
     exit_code: 0,
     backend: "docker",
+    ...overrides,
   };
   // Stand-in for Sandbox 3.2+: it coordinates a scoped run itself and reuses a saved receipt.
   const defaultRun = `
@@ -269,6 +270,18 @@ test("scoped failed receipts retain Sandbox evidence and cannot pass", async (t)
   }
 });
 
+test("passed status cannot override command failure or a foreign backend", async (t) => {
+  for (const overrides of [{ exit_code: 1 }, { backend: "local" }]) {
+    const f = fixture(t, { overrides });
+    for (const scope of [undefined, "lot"]) {
+      const outcome = await invokeSandboxValidation("run", { ...f.options, scope });
+      assert.equal(outcome.exitCode, 2);
+      assert.equal(outcome.result.run_id, f.receipt.run_id);
+      assert.equal(outcome.result.exit_code, f.receipt.exit_code);
+    }
+  }
+});
+
 test("scoped timeout leaves review evidence and never starts a replacement execution", async (t) => {
   const f = fixture(t, { run: "setInterval(()=>{},1000);" });
   const original = global.setTimeout;
@@ -310,11 +323,12 @@ test("legacy unscoped runs invoke standalone Sandbox without coordinator or scop
 test("direct SDK evidence stores are forwarded only to commands supporting --store", async (t) => {
   const f = fixture(t);
   const vector = require("./fixtures/sandbox-scope-v2.json").cases[0];
-  fs.writeFileSync(f.request, JSON.stringify(vector.request));
+  fs.writeFileSync(f.request, JSON.stringify({ ...vector.request, workspace: path.dirname(f.request) }));
+  const scopeHash = expectedSandboxScope(f.request, vector.scope);
   const argvFile = path.join(path.dirname(f.request), "direct-sdk-argv.json");
   const choice = {
     schema_version: "snipara.validation.choice.v1",
-    scope_sha256: vector.sha256,
+    scope_sha256: scopeHash,
     authority: "operator_asserted",
     choice: "alternative",
     environment: "reviewed environment",
@@ -324,7 +338,7 @@ test("direct SDK evidence stores are forwarded only to commands supporting --sto
   const responses = {
     gate: {
       status: "sandbox_ready",
-      scope_sha256: vector.sha256,
+      scope_sha256: scopeHash,
       sandbox_used: false,
       execution_authorized_by_gate: false,
       readiness: {
@@ -382,7 +396,46 @@ console.log(JSON.stringify(${JSON.stringify(responses)}[args[1]]));
   }
 });
 
-test("coordinated controls need explicit scope and appear only on run help", async (t) => {
+test("gate checks the selected coordination directory without writing to the archive", async (t) => {
+  const f = fixture(t);
+  const root = path.dirname(f.request);
+  const workspace = path.join(root, "archive");
+  fs.mkdirSync(workspace, { mode: 0o555 });
+  fs.writeFileSync(f.request, JSON.stringify({ workspace, image: "sha256:" + "a".repeat(64), argv: ["true"] }));
+  const gate = {
+    status: "sandbox_ready",
+    scope_sha256: expectedSandboxScope(f.request, f.options.scope),
+    sandbox_used: false,
+    execution_authorized_by_gate: false,
+    readiness: { schema_version: f.receipt.schema_version, ready: true, backend: "docker", image_id: "sha256:synthetic" },
+  };
+  fs.writeFileSync(f.sandboxCommand, "#!" + process.execPath + "\n" +
+    "if(process.argv.includes('--coordination-root')) process.exit(1);\n" +
+    "console.log(" + JSON.stringify(JSON.stringify(gate)) + ");");
+  const options = { ...f.options, coordinationRoot: root };
+  const ready = await invokeSandboxValidation("gate", options);
+  assert.equal(ready.exitCode, 0);
+  assert.equal(fs.existsSync(f.store), false);
+  fs.symlinkSync(workspace, f.store);
+  for (const store of [f.store, path.join(f.store, "nested")]) {
+    const linked = await invokeSandboxValidation("gate", { ...options, store });
+    assert.equal(linked.result.reason_code, "coordination_unavailable");
+  }
+  fs.unlinkSync(f.store);
+  assert.equal(fs.existsSync(path.join(root, ".snipara")), false);
+  const outside = { ...options, store: path.join(path.dirname(root), "other-store") };
+  assert.equal((await invokeSandboxValidation("gate", outside)).result.reason_code, "coordination_unavailable");
+  fs.symlinkSync(workspace, path.join(root, ".snipara"));
+  for (const input of [f.options, options, { ...options, coordinationRoot: workspace }]) {
+    const blocked = await invokeSandboxValidation("gate", input);
+    assert.equal(blocked.exitCode, 2);
+    assert.equal(blocked.result.reason_code, "coordination_unavailable");
+    assert.equal(blocked.result.execution_authorized_by_gate, false);
+  }
+  assert.deepEqual(fs.readdirSync(workspace), []);
+});
+
+test("coordinated controls need explicit scope and appear on the appropriate commands", async (t) => {
   const f = fixture(t);
   for (const [action, options] of [
     ["run", { noReuse: true }],
@@ -406,7 +459,7 @@ test("coordinated controls need explicit scope and appear only on run help", asy
     });
     assert.equal(help.status, 0, help.stderr);
     assert.equal(help.stdout.includes("--no-reuse"), action === "run");
-    assert.equal(help.stdout.includes("--coordination-root"), action === "run");
+    assert.equal(help.stdout.includes("--coordination-root"), ["run", "gate"].includes(action));
     assert.equal(help.stdout.includes("--orchestrator-command"), false);
   }
 });

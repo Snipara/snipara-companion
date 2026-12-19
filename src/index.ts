@@ -946,7 +946,12 @@ for (const action of ["gate", "choose", "diagnose", "run", "verify", "status", "
   const validationCommand = validation
     .command(action)
     .option("--request <file>", "Standalone Sandbox validation request JSON")
-    .option("--scope <id>", "Authorized workflow or lot identity")
+    .option(
+      "--scope <id>",
+      action === "verify"
+        ? "Local evidence label only. Sandbox verifies the request and run ID."
+        : "Authorized workflow or lot identity"
+    )
     .option("--store <path>", "Durable Sandbox evidence directory")
     .option("--choice <choice>", "Explicit user choice: alternative, install, local or skip")
     .option("--environment <name>", "Name the chosen alternative environment")
@@ -954,12 +959,16 @@ for (const action of ["gate", "choose", "diagnose", "run", "verify", "status", "
     .option("--sandbox-command <path>", "Explicit Sandbox executable; no shell interpolation")
     .option("--toolchain-manifest <file>", "Explicit operator-owned managed manifest");
   if (action === "run") {
-    validationCommand
-      .option("--no-reuse", "Request a fresh scoped run while retaining the shared validation lock")
-      .option(
-        "--coordination-root <directory>",
-        "Use the same operator-approved coordination root as the MCP server"
-      );
+    validationCommand.option(
+      "--no-reuse",
+      "Request a fresh scoped run while retaining the shared validation lock"
+    );
+  }
+  if (["gate", "run"].includes(action)) {
+    validationCommand.option(
+      "--coordination-root <directory>",
+      "Use the same operator-approved coordination root as the MCP server"
+    );
   }
   if (["verify", "status", "cancel"].includes(action)) {
     validationCommand.option("--run-id <id>", "Sandbox run identity");

@@ -3,7 +3,21 @@ import { openSync, readSync, closeSync, fstatSync, constants, realpathSync } fro
 import { isAbsolute, resolve, posix } from "node:path";
 import { createHash } from "node:crypto";
 
+/** Only normalize the same system aliases as Sandbox. */
+export function sandboxPath(file: string): string {
+  if (!file || file.split("/").includes("..")) throw new Error("Invalid Sandbox path");
+  const absolute = resolve(file);
+  for (const prefix of ["/tmp", "/var"])
+    if (absolute === prefix || absolute.startsWith(prefix + "/"))
+      return realpathSync(prefix) + absolute.slice(prefix.length);
+  return absolute;
+}
+
 export function expectedSandboxScope(requestFile: string, scope: string): string {
+  return sandboxScopeIdentity(requestFile, scope).sha256;
+}
+
+export function sandboxScopeIdentity(requestFile: string, scope: string) {
   if (!scope || Array.from(scope).length > 256) throw new Error("Explicit bounded scope required");
   const fd = openSync(
     requestFile,
@@ -68,12 +82,7 @@ export function expectedSandboxScope(requestFile: string, scope: string): string
     /\s/.test(r.image)
   )
     throw new Error("Unsupported request identity");
-  let workspace = resolve(r.workspace);
-  for (const prefix of ["/tmp", "/var"])
-    if (workspace === prefix || workspace.startsWith(prefix + "/")) {
-      workspace = realpathSync(prefix) + workspace.slice(prefix.length);
-      break;
-    }
+  const workspace = sandboxPath(r.workspace);
   const profile = r.profile === undefined ? "python" : r.profile;
   const cwd = r.cwd === undefined ? "." : r.cwd;
   if (
@@ -141,5 +150,5 @@ export function expectedSandboxScope(requestFile: string, scope: string): string
   }
   if (parts.some((value) => Buffer.from(value, "utf8").toString("utf8") !== value))
     throw new Error("Invalid Unicode identity");
-  return createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex");
+  return { workspace, sha256: createHash("sha256").update(JSON.stringify(parts), "utf8").digest("hex") };
 }
