@@ -18,8 +18,8 @@ function subject(response, calls) {
       if (response instanceof Error) throw response;
       return {status: 0, stdout: JSON.stringify(response), stderr: ''};
     },
-  } : name === '../runtime/managed-toolchain'
-    ? loadRuntimeSource(path.resolve(__dirname, '../src/runtime/managed-toolchain.ts'))
+  } : name.startsWith('../runtime/')
+    ? loadRuntimeSource(path.resolve(__dirname, '../src/commands', name + '.ts'))
     : original(name);
   loaded._compile(ts.transpileModule(fs.readFileSync(file, 'utf8'), {
     compilerOptions: {module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true},
@@ -43,6 +43,13 @@ test('preparation preserves literal arguments, explicit output and image contrac
   const outcome = await subject(response, calls)('prepare', {profile: 'node-ci', workspace: '/work/project', image: 'sha256:' + 'a'.repeat(64), output: '/work/request.json', command: response.argv});
   assert.equal(outcome.exitCode, 0);
   assert.deepEqual(calls[0][1], ['validation', 'prepare', '--profile', 'node-ci', '--workspace', '/work/project', '--image', 'sha256:' + 'a'.repeat(64), '--output', '/work/request.json', '--', ...response.argv]);
+});
+
+test('command preparation explains the argument limit before invoking Sandbox', async () => {
+  const calls = [];
+  await assert.rejects(subject({}, calls)('prepare', {profile: 'node-ci', workspace: '/work', image: 'image',
+    command: ['node', '-e', 'x'.repeat(4107)]}), /argv\[2\].*4107 Unicode code points.*4096.*reviewed script/);
+  assert.equal(calls.length, 0);
 });
 
 test('inspection cannot be promoted into an execution authorization', async () => {

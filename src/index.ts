@@ -84,6 +84,7 @@ import { Command, Option } from "commander";
 import { invokeSandboxValidation } from "./runtime/sandbox-validation";
 import { recordVerifiedReceipt } from "./runtime/memory-sources";
 import { validationMetadata } from "./commands/validation-profile";
+import { validationCases } from "./commands/validation-cases";
 import { inspectManagedToolchain } from "./runtime/managed-toolchain";
 import { launchManagedMcp } from "./runtime/managed-mcp";
 import { warnIfCompanionUpdateAvailable } from "./runtime/version-check";
@@ -341,6 +342,7 @@ import { workflowSyncPolicyLedgerCommand } from "./commands/policy-ledger-sync";
 import { loadConfig } from "./config/store";
 
 import { previewSandboxValidationRequest } from "./commands/sandbox-evidence-card";
+import { validationManifest } from "./commands/validation-manifest";
 import { readWorkflowContinuityFile } from "./commands/workflow-continuity";
 import {
   renderWorkflowEfficiency,
@@ -928,6 +930,20 @@ validation
     process.exitCode = outcome.exitCode;
   });
 validation
+  .command("cases")
+  .description("Check expected test cases across Jest JSON reports without verifying receipts")
+  .requiredOption("--inventory <file>", "Reviewed JSON array of file, fullName and optional waiver")
+  .requiredOption(
+    "--reports <files...>",
+    "Successful profile reports relative to the current directory"
+  )
+  .action((options) => {
+    const result = validationCases(options);
+    console.log(JSON.stringify(result));
+    process.exitCode =
+      result.status === "invalid_input" ? 2 : result.status === "incomplete" ? 1 : 0;
+  });
+validation
   .command("preview")
   .description(
     "Read a bounded local request preview; no engine, validation or execution is performed"
@@ -942,6 +958,18 @@ validation
     });
     console.log(JSON.stringify(previewSandboxValidationRequest(bytes.toString("utf8")), null, 2));
   });
+validation
+  .command("manifest")
+  .description("Summarize saved evidence and compare identities without verifying or running jobs")
+  .requiredOption("--batch <file>", "Workspace-relative JSON listing runs and optional case results")
+  .action(({ batch }) => {
+    try {
+      console.log(JSON.stringify(validationManifest(batch)));
+    } catch {
+      console.log(JSON.stringify({ status: "invalid_input", reason: "Check batch entries, unique run IDs, case counts and local evidence files." }));
+      process.exitCode = 2;
+    }
+  });
 for (const action of ["gate", "choose", "diagnose", "run", "verify", "status", "cancel"]) {
   const validationCommand = validation
     .command(action)
@@ -949,7 +977,7 @@ for (const action of ["gate", "choose", "diagnose", "run", "verify", "status", "
     .option(
       "--scope <id>",
       action === "verify"
-        ? "Local evidence label only. Sandbox verifies the request and run ID."
+        ? "Require the lot bound by Companion validation run. Omit for historical verification without a lot check."
         : "Authorized workflow or lot identity"
     )
     .option("--store <path>", "Durable Sandbox evidence directory")

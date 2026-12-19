@@ -38,7 +38,7 @@ export function defaultManagedToolchainPath(home = os.homedir()): string {
   return path.join(home, ".local", "share", "snipara", "toolchains", "active.json");
 }
 
-function ownedDirectory(directory: string, privateMode: boolean): void {
+export function ownedDirectory(directory: string, privateMode: boolean): void {
   const info = fs.lstatSync(directory);
   if (
     !info.isDirectory() ||
@@ -53,7 +53,7 @@ function ownedDirectory(directory: string, privateMode: boolean): void {
   }
 }
 
-function readOwnedFile(
+export function readOwnedFile(
   filename: string,
   maximum: number,
   privateMode: boolean,
@@ -261,10 +261,7 @@ export function inspectManagedToolchain(
 }
 
 /** Inspect the directory Sandbox would lock, without creating any state. */
-export function checkCoordinationDirectory(workspace: string, explicit?: string): void {
-  let directory = managedCoordinationRoot(workspace, explicit, {}, workspace);
-  if ((explicit && directory !== explicit) || fs.realpathSync(workspace) !== workspace)
-    throw new Error("Invalid coordination path");
+export function checkCoordinationDirectory(directory: string): void {
   for (const name of [".snipara", "validation-reuse"]) {
     const child = path.join(directory, name);
     if (!fs.lstatSync(child, { throwIfNoEntry: false })) break;

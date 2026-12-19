@@ -1,12 +1,15 @@
 /** Saved Sandbox verification is historical context; this pure projection never runs a verifier. */
 import { createHash } from "node:crypto";
 import { checkpointText } from "../session/checkpoint";
+import { sandboxArgvError } from "../runtime/sandbox-identity";
 
 type Data = Record<string, unknown>;
 const record = (value: unknown): value is Data => !!value && typeof value === "object" && !Array.isArray(value);
 const digest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 const runId = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
 const imageId = (value: unknown): value is string => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+export const immutableImageReference = (value: unknown): boolean =>
+  typeof value === "string" && (imageId(value) || /@sha256:[a-f0-9]{64}$/.test(value));
 const SCHEMA = "snipara.sandbox.validation.v1";
 
 export interface SandboxEvidenceOptions {
@@ -27,7 +30,7 @@ export interface SandboxEvidenceCard {
   reuse: { status: "requires_fresh_verification"; eligible: false; denialReasons: string[] };
   nextAction?: { argv: string[]; automaticExecution: false; dispatchesTests: false };
 }
-function safeRelative(value: unknown): value is string {
+export function safeRelative(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 512 &&
     !value.startsWith("-") && !value.startsWith("/") && !/[\\:]/.test(value) &&
     !Array.from(value).some((character) => {
@@ -35,6 +38,15 @@ function safeRelative(value: unknown): value is string {
       return code !== undefined && (code <= 31 || code === 127);
     }) &&
     !value.split("/").some((part) => part === ".." || part === "") && checkpointText(value, 512) === value;
+}
+
+export function sandboxReceiptIdentity(receipt: Data | null) {
+  const identity: SandboxEvidenceCard["receipt"] = {};
+  if (digest(receipt?.request_sha256)) identity.requestSha256 = receipt.request_sha256;
+  if (record(receipt?.snapshot) && digest(receipt.snapshot.sha256)) identity.snapshotSha256 = receipt.snapshot.sha256;
+  if (imageId(receipt?.image_id)) identity.imageId = receipt.image_id;
+  if (digest(receipt?.command_sha256)) identity.commandSha256 = receipt.command_sha256;
+  return identity;
 }
 
 export function projectSandboxEvidenceCard(saved: unknown, options: SandboxEvidenceOptions = {}): SandboxEvidenceCard {
@@ -56,7 +68,6 @@ export function projectSandboxEvidenceCard(saved: unknown, options: SandboxEvide
   result.savedVerifierClaim = saved.valid ? "valid" : "invalid";
   result.receipt.runId = saved.run_id;
   const receipt = record(saved.receipt) ? saved.receipt : null;
-  const snapshot = receipt && record(receipt.snapshot) ? receipt.snapshot : null;
   // Same public verifier success floor as the CLI adapter; saved JSON still grants no proof.
   const accepted = receipt?.schema_version === SCHEMA && receipt.run_id === saved.run_id &&
     receipt.status === "passed" && receipt.cleanup_complete === true && receipt.exit_code === 0 && receipt.backend === "docker";
@@ -68,18 +79,19 @@ export function projectSandboxEvidenceCard(saved: unknown, options: SandboxEvide
   if (!options.expectedRunId) denied.push("task_run_binding_not_observed");
   else if (!runId(options.expectedRunId) || options.expectedRunId !== saved.run_id) denied.push("run_identity_mismatch");
   const identities = [
-    ["requestSha256", receipt?.request_sha256, options.current?.requestSha256, "request_changed", "current_request_not_observed", digest],
-    ["snapshotSha256", snapshot?.sha256, options.current?.snapshotSha256, "snapshot_changed", "current_snapshot_not_observed", digest],
-    ["imageId", receipt?.image_id, options.current?.imageId, "image_changed", "current_image_not_observed", imageId],
+    ["requestSha256", "request_changed", "current_request_not_observed", digest],
+    ["snapshotSha256", "snapshot_changed", "current_snapshot_not_observed", digest],
+    ["imageId", "image_changed", "current_image_not_observed", imageId],
   ] as const;
-  for (const [key, previous, current, changed, missing, valid] of identities) {
-    if (valid(previous)) result.receipt[key] = previous;
-    else denied.push(`saved_${key}_invalid`);
+  Object.assign(result.receipt, sandboxReceiptIdentity(receipt));
+  for (const [key, changed, missing, valid] of identities) {
+    const previous = result.receipt[key];
+    const current = options.current?.[key];
+    if (!previous) denied.push(`saved_${key}_invalid`);
     if (current === undefined) denied.push(missing);
     else if (!valid(current)) denied.push(`current_${key}_invalid`);
     else if (valid(previous) && current !== previous) denied.push(changed);
   }
-  if (digest(receipt?.command_sha256)) result.receipt.commandSha256 = receipt.command_sha256;
   if (options.expectedRunId !== undefined && options.expectedRunId !== saved.run_id) {
     denied.push("verify_action_requires_matching_task_run");
   } else if (safeRelative(options.requestPath) && (options.storePath === undefined || safeRelative(options.storePath))) {
@@ -101,8 +113,9 @@ export function previewSandboxValidationRequest(text: string): {
   if (Buffer.byteLength(text, "utf8") > 65536) throw new Error("Request preview exceeds 64KiB");
   const value: unknown = JSON.parse(text);
   if (!record(value) || typeof value.workspace !== "string" || typeof value.image !== "string" ||
-      !Array.isArray(value.argv) || !value.argv.length || value.argv.length > 256 ||
-      value.argv.some((arg) => typeof arg !== "string" || arg.length > 4000)) throw new Error("Invalid request preview structure");
+      !Array.isArray(value.argv)) throw new Error("Invalid request preview structure");
+  const error = sandboxArgvError(value.argv);
+  if (error) throw new Error(error);
   const limits: Data = {};
   for (const key of ["timeout_seconds", "cpus", "memory_mb", "pids", "disk_mb"]) {
     if (typeof value[key] === "number" && Number.isFinite(value[key])) limits[key] = value[key];
@@ -116,7 +129,7 @@ export function previewSandboxValidationRequest(text: string): {
   return { schemaVersion: "snipara.validation.request_preview.v1", requestFileSha256: createHash("sha256").update(text).digest("hex"),
     canonicalRequestIdentity: false, validatedBySandbox: false, executionAuthorized: false,
     summary: { workspace: checkpointText(value.workspace, 512), image: checkpointText(value.image, 256),
-      immutableImageReference: imageId(value.image) || /@sha256:[a-f0-9]{64}$/.test(value.image),
+      immutableImageReference: immutableImageReference(value.image),
       profile: typeof value.profile === "string" ? checkpointText(value.profile, 32) : "python",
       argv: value.argv.map((arg) => checkpointText(arg as string, 2000)), limits, requirements } };
 }

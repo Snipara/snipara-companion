@@ -71,7 +71,8 @@ test('status keeps running and failure evidence instead of an unavailable prompt
     fs.writeFileSync(executable,`#!${process.execPath}\nconsole.log(${JSON.stringify(JSON.stringify(value))});\n`,{mode:0o755});
     const result=await invokeSandboxValidation('status',{sandboxCommand:executable,runId:'a'.repeat(32)});
     assert.equal(result.exitCode,0);
-    assert.deepEqual(result.result,value);
+    const primary = {failed: 'command_failed', cancelled: 'execution_cancelled'}[status];
+    assert.deepEqual(result.result, primary ? {...value, failure: {primary, secondary: []}} : value);
   }
 });
 

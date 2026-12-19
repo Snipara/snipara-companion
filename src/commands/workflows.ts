@@ -7685,13 +7685,13 @@ function printRuntimeHint(query: string, mode: WorkflowMode): void {
     const runtimeLabel = runtimeHintVersionLabel(report);
     console.log(`Snipara Sandbox is installed${runtimeLabel}.`);
     console.log(
-      "Run deterministic repository tests with: snipara-sandbox validation run --request <request.json> --store <proof-store>"
+      "Run deterministic repository tests with: snipara-companion validation run --request <request.json> --scope <workflow-or-lot-id> --store <proof-store>"
     );
     console.log(
-      "Before integration: snipara-sandbox validation verify --request <request.json> --run-id <run-id> --store <proof-store>"
+      "Before integration: snipara-companion validation verify --request <request.json> --scope <workflow-or-lot-id> --run-id <run-id> --store <proof-store>"
     );
     console.log(
-      "Use native MCP validation_diagnose/run/status/verify for the same repository-validation contract. No LLM API key is required."
+      "Native MCP validation_verify checks historical evidence without Companion's lot check. No LLM API key is required."
     );
     console.log(
       "Installation detection is not readiness. Follow the gate result and record an explicit scoped choice if Docker or the required image is unavailable."

@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+const { isolatedEnv } = require("./helpers/isolated-env.cjs");
 const { loadRuntimeSource: loadSource } = require("./helpers/runtime-source.cjs");
 const { invokeSandboxValidation } = loadSource(
   path.resolve(__dirname, "../src/runtime/sandbox-validation.ts")
@@ -21,7 +22,11 @@ function fixture(t, { help = "Options: --scope --no-reuse", run, overrides } = {
   const callsFile = path.join(folder, "calls.jsonl");
   const executionsFile = path.join(folder, "executions.jsonl");
   const savedFile = path.join(folder, "saved.json");
-  fs.writeFileSync(request, "{}");
+  const verifyFile = path.join(folder, "verify.json");
+  fs.writeFileSync(
+    request,
+    JSON.stringify({ workspace: folder, image: "sha256:" + "a".repeat(64), argv: ["true"] })
+  );
   const receipt = {
     schema_version: "snipara.sandbox.validation.v1",
     run_id: "a".repeat(32),
@@ -29,17 +34,21 @@ function fixture(t, { help = "Options: --scope --no-reuse", run, overrides } = {
     cleanup_complete: true,
     exit_code: 0,
     backend: "docker",
+    request_sha256: "b".repeat(64),
     ...overrides,
   };
   // Stand-in for Sandbox 3.2+: it coordinates a scoped run itself and reuses a saved receipt.
   const defaultRun = `
 const savedFile=${JSON.stringify(savedFile)};
+fs.mkdirSync(${JSON.stringify(path.join(store, receipt.run_id))},{recursive:true,mode:0o700});
+const key="c".repeat(64);
+const tail={output_tail:"tests passed",output_tail_truncated:false};
 if(fs.existsSync(savedFile)&&!args.includes('--no-reuse')) {
-  console.log(JSON.stringify({...JSON.parse(fs.readFileSync(savedFile,'utf8')),work_reuse:{state:'reused'}}));
+  console.log(JSON.stringify({...JSON.parse(fs.readFileSync(savedFile,'utf8')),...tail,work_reuse:{state:'reused',key}}));
 } else {
   fs.appendFileSync(${JSON.stringify(executionsFile)},'run\\n');
   fs.writeFileSync(savedFile,JSON.stringify(receipt));
-  console.log(JSON.stringify({...receipt,work_reuse:{state:'executed'}}));
+  console.log(JSON.stringify({...receipt,...tail,work_reuse:{state:'executed',key}}));
 }`;
   fs.writeFileSync(
     sandboxCommand,
@@ -48,6 +57,7 @@ const fs=require('node:fs');const args=process.argv.slice(2);
 const receipt=${JSON.stringify(receipt)};
 fs.appendFileSync(${JSON.stringify(callsFile)},JSON.stringify({args,env:Object.keys(process.env)})+'\\n');
 if(args.includes('--help')) {console.log(${JSON.stringify(help)});process.exit(0);}
+if(args[1]==='verify'&&!args.includes('--scope')) {console.log(fs.readFileSync(${JSON.stringify(verifyFile)},'utf8'));process.exit(0);}
 if(!args.includes('--scope')) {fs.appendFileSync(${JSON.stringify(executionsFile)},'run\\n');console.log(JSON.stringify(receipt));process.exit(0);}
 ${run ?? defaultRun}
 `,
@@ -60,11 +70,75 @@ ${run ?? defaultRun}
     store,
     sandboxCommand,
     receipt,
+    verifyFile,
     options: { request, store, sandboxCommand, scope: 'lot "quoted" $literal' },
     calls: () => readLines(callsFile).map((line) => JSON.parse(line)),
     executions: () => readLines(executionsFile).length,
   };
 }
+
+// Return the failed command's own output, independent of the successful reuse fixture.
+const failedRun = 'console.log(JSON.stringify({...receipt, work_reuse:{state:"executed"}}));';
+
+test("the first failure survives later collection and cleanup errors", async (t) => {
+  for (const [overrides, primary, secondary] of [
+    [{ status: "failed", exit_code: 1 }, "command_failed", []],
+    [{ status: "failed", exit_code: 137, log_error: "log", artifact_error: "missing",
+       cleanup_complete: false, stage: "cleanup" }, "command_failed",
+     ["output_collection_failed", "artifact_collection_failed", "cleanup_failed"]],
+    [{ status: "artifact_error", artifact_error: "missing" }, "artifact_collection_failed", []],
+    [{ status: "collection_error", log_error: "log" }, "output_collection_failed", []],
+    [{ status: "timeout", exit_code: null, stage: "command_execution" }, "execution_timeout", []],
+    [{ status: "timeout", exit_code: 3 }, "command_failed", ["execution_timeout"]],
+    [{ status: "cancelled", exit_code: null }, "execution_cancelled", []],
+    [{ status: "failed", exit_code: null, signal: "SIGTERM" }, "command_failed", []],
+    [{ status: "cleanup_failed", cleanup_complete: false }, "cleanup_failed", []],
+  ]) {
+    const f = fixture(t, { run: failedRun, overrides: { stage: "result_collection", ...overrides } });
+    const { exitCode, result } = await invokeSandboxValidation("run", f.options);
+    assert.equal(exitCode, 2);
+    assert.deepEqual(result, { ...f.receipt, work_reuse: { state: "executed" },
+      failure: { primary, secondary } });
+  }
+});
+
+test("historical failures keep their original receipt and verifier reasons", async (t) => {
+  const f = fixture(t, { overrides: { status: "failed", exit_code: 1 } });
+  const reply = { schema_version: f.receipt.schema_version, run_id: f.receipt.run_id,
+    valid: false, reasons: ["run_not_accepted"], receipt: f.receipt };
+  fs.writeFileSync(f.sandboxCommand, '#!' + process.execPath + '\nconsole.log(JSON.stringify(' + JSON.stringify(reply) + '));');
+  const { result, exitCode } = await invokeSandboxValidation("verify", { ...f.options, runId: reply.run_id });
+  assert.equal(exitCode, 2);
+  assert.deepEqual(result, { ...reply, failure: { primary: "command_failed", secondary: [] } });
+});
+
+test("disk hints cite explicit paths without copying logs or overriding the exit status", async (t) => {
+  const f = fixture(t, { run: failedRun, overrides: { status: "failed", exit_code: 1,
+    output_tail: "No space left on device: '/tmp/private-cache'\n/work/unrelated" } });
+  const { result } = await invokeSandboxValidation("run", f.options);
+  assert.deepEqual(result.failure, { primary: "command_failed", secondary: [],
+    storage_hint: { code: "ENOSPC", mount: "/tmp" } });
+});
+
+test("a rejected request identifies the oversized argument without echoing it", async (t) => {
+  const f = fixture(t, { run: 'console.error("Invalid validation request request.json: argv: Value error, argv contains an empty, oversized or NUL argument"); process.exit(2);' });
+  fs.writeFileSync(f.request, JSON.stringify({ argv: ["node", "-e", "🧪".repeat(4107)] }));
+  const { result, exitCode } = await invokeSandboxValidation("gate", f.options);
+  assert.equal(exitCode, 2);
+  assert.match(result.reason, /argv\[2\].*4107 Unicode code points.*4096.*reviewed script/);
+  assert.doesNotMatch(JSON.stringify(result), /🧪/);
+});
+
+test("a scoped rejection adds a reason without changing the reuse decision", async (t) => {
+  const blocked = { status: "validation_reuse_needs_review", reason_code: "request_invalid",
+    work_reuse: { state: "needs_review", reason: "Invalid validation request file: argv: invalid" } };
+  const f = fixture(t, { run: "console.log(JSON.stringify(" + JSON.stringify(blocked) + "));" });
+  fs.writeFileSync(f.request, JSON.stringify({ argv: ["node", "x".repeat(9408)] }));
+  const { result, exitCode } = await invokeSandboxValidation("run", f.options);
+  assert.equal(exitCode, 2);
+  assert.match(result.reason, /argv\[1\].*9408 Unicode code points.*4096/);
+  assert.deepEqual(result.work_reuse, blocked.work_reuse);
+});
 
 test("scoped runs go to Sandbox directly and preserve shared reuse receipts with a clean environment", async (t) => {
   const f = fixture(t);
@@ -83,8 +157,15 @@ test("scoped runs go to Sandbox directly and preserve shared reuse receipts with
     const second = await invokeSandboxValidation("run", f.options);
     assert.equal(first.exitCode, 0);
     assert.equal(second.exitCode, 0);
-    assert.deepEqual(first.result, { ...f.receipt, work_reuse: { state: "executed" } });
-    assert.deepEqual(second.result, { ...f.receipt, work_reuse: { state: "reused" } });
+    const bound = {
+      ...f.receipt,
+      output_tail: "tests passed",
+      output_tail_truncated: false,
+      scope_sha256: expectedSandboxScope(f.request, f.options.scope),
+    };
+    const key = "c".repeat(64);
+    assert.deepEqual(first.result, { ...bound, work_reuse: { state: "executed", key } });
+    assert.deepEqual(second.result, { ...bound, work_reuse: { state: "reused", key } });
     const calls = f.calls();
     assert.equal(calls.filter((call) => call.args.includes("--help")).length, 2);
     const runs = calls.filter((call) => !call.args.includes("--help"));
@@ -142,6 +223,17 @@ test("no-reuse asks the same coordinator for a fresh run", async (t) => {
   assert.equal(JSON.parse(cliRun.stdout).work_reuse.state, "executed");
   assert.equal(f.executions(), 3);
   assert.equal(f.calls().filter((call) => call.args.includes("--no-reuse")).length, 2);
+});
+
+test("forced fresh rejects a reused response without launching twice", async (t) => {
+  const f = fixture(t, {
+    run: 'console.log(JSON.stringify({...receipt, work_reuse:{state:"reused"}}));',
+  });
+  const { exitCode, result } = await invokeSandboxValidation("run", { ...f.options, noReuse: true });
+  assert.equal(exitCode, 2);
+  assert.equal(result.reason_code, "fresh_execution_required");
+  assert.equal(result.work_reuse.state, "reused");
+  assert.equal(f.calls().filter((call) => call.args.includes("--no-reuse")).length, 1);
 });
 
 test("busy and interrupted coordination remain nonpassing without a fabricated run identity", async (t) => {
@@ -266,7 +358,9 @@ test("scoped failed receipts retain Sandbox evidence and cannot pass", async (t)
     const f = fixture(t, { run: `console.log(${JSON.stringify(JSON.stringify(response))});` });
     const outcome = await invokeSandboxValidation("run", f.options);
     assert.equal(outcome.exitCode, 2);
-    assert.deepEqual(outcome.result, response);
+    assert.deepEqual(outcome.result, response.status === "failed"
+      ? { ...response, failure: { primary: "command_failed", secondary: [] } }
+      : response);
   }
 });
 
@@ -318,6 +412,61 @@ test("legacy unscoped runs invoke standalone Sandbox without coordinator or scop
     "--store",
     f.store,
   ]);
+});
+
+test("verify requires the lot observed at run time, including on explicit reuse", (t) => {
+  const f = fixture(t);
+  const cwd = path.dirname(f.request);
+  const runId = f.receipt.run_id;
+  const journal = path.join(cwd, ".snipara/workflow/validation-receipts.json");
+  const verify = {
+    schema_version: f.receipt.schema_version,
+    valid: true,
+    reasons: [],
+    run_id: runId,
+    continuity: "historical_proof_only",
+    receipt: f.receipt,
+  };
+  const respond = (changes = {}) =>
+    fs.writeFileSync(f.verifyFile, JSON.stringify({ ...verify, ...changes }));
+  function invoke(action, scope, status) {
+    const child = spawnSync(process.execPath, [
+      path.resolve(__dirname, "../dist/index.js"), "validation", action,
+      "--request", f.request, "--store", f.store, "--sandbox-command", f.sandboxCommand,
+      ...(action === "verify" ? ["--run-id", runId] : []),
+      ...(scope === undefined ? [] : ["--scope", scope]),
+    ], { cwd, encoding: "utf8", env: isolatedEnv() });
+    assert.equal(child.status, status, child.stderr || child.stdout);
+    return JSON.parse(child.stdout);
+  }
+  const lot = f.options.scope;
+  respond();
+  assert.deepEqual(invoke("verify", undefined, 0), verify);
+  const historical = fs.readFileSync(journal, "utf8");
+  assert.deepEqual(invoke("verify", lot, 2).reasons, ["scope_unbound"]);
+  assert.equal(fs.readFileSync(journal, "utf8"), historical);
+  invoke("run", lot, 0);
+  const wrong = invoke("verify", "other-lot", 2);
+  assert.equal(wrong.valid, false);
+  assert.deepEqual(wrong.reasons, ["scope_mismatch"]);
+  assert.equal(fs.readFileSync(journal, "utf8"), historical);
+  assert.equal(invoke("verify", lot, 0).scope_sha256, expectedSandboxScope(f.request, lot));
+  assert.equal(JSON.parse(fs.readFileSync(journal)).receipts[0].scope, lot);
+  assert.equal(invoke("run", lot, 0).work_reuse.state, "reused");
+  assert.equal(invoke("run", "other-lot", 2).reason_code, "scope_mismatch");
+  assert.deepEqual(invoke("verify", "other-lot", 2).reasons, ["scope_mismatch"]);
+  assert.deepEqual(invoke("verify", lot, 0).receipt, f.receipt);
+  respond({ receipt: { ...f.receipt, request_sha256: "d".repeat(64) } });
+  assert.equal(invoke("verify", lot, 2).valid, false);
+  respond({ valid: false, reasons: ["snapshot_changed"] });
+  assert.deepEqual(invoke("verify", lot, 2).reasons, ["snapshot_changed"]);
+  respond();
+  const binding = path.join(f.store, runId, "companion-scope.sha256");
+  fs.renameSync(binding, binding + ".old");
+  assert.deepEqual(invoke("verify", lot, 2).reasons, ["scope_unbound"]);
+  fs.symlinkSync(binding + ".old", binding);
+  assert.deepEqual(invoke("verify", lot, 2).reasons, ["scope_unbound"]);
+  assert.deepEqual(invoke("verify", undefined, 0), verify);
 });
 
 test("direct SDK evidence stores are forwarded only to commands supporting --store", async (t) => {
@@ -374,7 +523,7 @@ console.log(JSON.stringify(${JSON.stringify(responses)}[args[1]]));
   for (const action of Object.keys(responses)) {
     const options = { request: f.request, store: f.store, sandboxCommand: f.sandboxCommand };
     if (["status", "cancel"].includes(action)) delete options.request;
-    if (action !== "run") options.scope = vector.scope;
+    if (!["run", "verify"].includes(action)) options.scope = vector.scope;
     if (["verify", "status", "cancel"].includes(action)) options.runId = f.receipt.run_id;
     if (action === "choose")
       Object.assign(options, {
@@ -415,11 +564,30 @@ test("gate checks the selected coordination directory without writing to the arc
   const options = { ...f.options, coordinationRoot: root };
   const ready = await invokeSandboxValidation("gate", options);
   assert.equal(ready.exitCode, 0);
+  assert.deepEqual(ready.result.coordination_preflight, {
+    ready: true,
+    request: fs.realpathSync(f.request),
+    workspace: fs.realpathSync(workspace),
+    coordination_root: fs.realpathSync(root),
+    store: path.join(fs.realpathSync(root), path.basename(f.store)),
+  });
+  const sharedRoot = await invokeSandboxValidation("gate", { ...options, store: root });
+  assert.equal(sharedRoot.exitCode, 0);
+  assert.equal(sharedRoot.result.coordination_preflight.store, fs.realpathSync(root));
+  if (process.getuid() !== 0) {
+    const blocked = await invokeSandboxValidation("gate", f.options);
+    assert.equal(blocked.exitCode, 2);
+    assert.deepEqual(blocked.result.readiness, gate.readiness);
+    assert.equal(blocked.result.coordination_preflight.ready, false);
+    assert.equal(blocked.result.coordination_preflight.coordination_root, fs.realpathSync(workspace));
+    assert.equal(blocked.result.coordination_preflight.failed_check, "coordination_root");
+  }
   assert.equal(fs.existsSync(f.store), false);
   fs.symlinkSync(workspace, f.store);
   for (const store of [f.store, path.join(f.store, "nested")]) {
     const linked = await invokeSandboxValidation("gate", { ...options, store });
     assert.equal(linked.result.reason_code, "coordination_unavailable");
+    assert.equal(linked.result.coordination_preflight.failed_check, "store");
   }
   fs.unlinkSync(f.store);
   assert.equal(fs.existsSync(path.join(root, ".snipara")), false);
@@ -435,12 +603,45 @@ test("gate checks the selected coordination directory without writing to the arc
   assert.deepEqual(fs.readdirSync(workspace), []);
 });
 
+test("a scoped run checks the same paths before launch and leaves read-only input alone", async (t) => {
+  const f = fixture(t);
+  const root = path.dirname(f.request);
+  const workspace = path.join(root, "archive");
+  fs.mkdirSync(workspace, { mode: 0o555 });
+  fs.writeFileSync(f.request, JSON.stringify({ workspace, image: "sha256:" + "a".repeat(64), argv: ["true"] }));
+  const options = { ...f.options, coordinationRoot: root, noReuse: true };
+  const outside = path.join(path.dirname(root), "other-store");
+  for (const [input, failed] of [
+    ...(process.getuid() === 0 ? [] : [[{ ...f.options, noReuse: true }, "coordination_root"]]),
+    [{ ...options, store: outside }, "store"],
+    [{ ...options, store: workspace }, "store"],
+    [{ ...options, coordinationRoot: workspace }, "request"],
+  ]) {
+    const { exitCode, result } = await invokeSandboxValidation("run", input);
+    assert.equal(exitCode, 2);
+    assert.equal(result.reason_code, "coordination_unavailable");
+    assert.equal(result.coordination_preflight.failed_check, failed);
+    assert.equal(result.execution_authorized_by_gate, false);
+    assert.equal(result.work_reuse.state, "needs_review");
+    assert.equal(result.run_id, undefined);
+    assert.match(result.reason, /--coordination-root/);
+    assert.match(result.reason, /--store/);
+  }
+  assert.ok(f.calls().every(({ args }) => args.includes("--help")));
+  assert.equal(fs.existsSync(f.store), false);
+  assert.equal((await invokeSandboxValidation("run", options)).exitCode, 0);
+  assert.equal(f.executions(), 1);
+  assert.deepEqual(fs.readdirSync(workspace), []);
+});
+
 test("coordinated controls need explicit scope and appear on the appropriate commands", async (t) => {
   const f = fixture(t);
   for (const [action, options] of [
     ["run", { noReuse: true }],
     ["run", { coordinationRoot: path.dirname(f.request) }],
     ["gate", { scope: "lot", noReuse: true }],
+    ["verify", { scope: "   ", runId: f.receipt.run_id }],
+    ["verify", { scope: "a".repeat(257), runId: f.receipt.run_id }],
   ]) {
     const outcome = await invokeSandboxValidation(action, {
       request: f.request,

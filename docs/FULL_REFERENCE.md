@@ -657,6 +657,35 @@ plan against current local workflow, Team Sync, proof, acceptance, and file
 scope signals. This is still advisory and fail-closed: the command does not
 approve work, execute proof gates, or spawn workers.
 
+## Validation batch manifest
+
+Run `snipara-companion validation manifest --batch batch.json > manifest.json`
+from the evidence directory. List each distinct run once, using relative paths
+from that directory. For example, to index a run and a saved case summary:
+
+```json
+{"runs":[{"run":"run.json","verify":"verify.json","store":"store"}],"cases":"cases.json"}
+```
+
+Save the JSON from `validation run` and optionally `validation verify`. Keep
+`store/<run_id>/receipt.json`, the log and artifacts intact. The optional
+`cases` file contains the batch inventory result (expected, passed, missing,
+duplicates and waivers). Case counts remain separate from per-run comparisons.
+The manifest pins paths, byte counts and SHA-256 digests without copying logs
+or case names. Keep the originals for fresh verification.
+
+To preview a match, add `current` to each run entry with independently observed
+`requestSha256`, `snapshotSha256`, `commandSha256`, `imageId` and `workKey`
+(Sandbox's scoped coordination key). Missing observations, changed inputs or
+inconsistent evidence prevent an exact match and yield reasons. An exact match
+compares saved observations only. Sandbox still checks the current request,
+scope, freshness and store before reuse. Pass `--no-reuse` to `validation run`
+to require execution. A reused response then exits 2.
+
+The command reads up to 512 runs and 512 MiB total. Invalid, missing, oversized
+or symlinked input files and duplicate IDs exit 2. A successful summary grants
+no execution or integration authority.
+
 ## Verification Plans
 
 Use `verify` when an agent asks what to prove before handoff or release:
@@ -679,6 +708,36 @@ It includes:
 - risk level and score when code impact is available
 - missing checks and caveats
 - suggested next commands
+
+## Check test cases across profiles
+
+After verifying each profile's receipt and report artifact against the intended
+candidate and lot, check coverage against a separately reviewed inventory.
+
+```bash
+snipara-companion validation cases --inventory expected.json --reports default.json sql.json
+```
+
+Use workspace-relative input paths to regular JSON files up to 16 MiB each.
+For example, `expected.json` could contain these two required cases.
+
+```json
+[
+  { "file": "/work/users.test.js", "fullName": "users reads own data" },
+  { "file": "/work/users.test.js", "fullName": "users isolates tenants" }
+]
+```
+
+Supply successful Jest JSON reports. Companion matches `testResults[].name`
+and `assertionResults[].fullName` exactly, including paths and generated IDs.
+Only `passed` counts. A pending case can pass in another profile. Repeated
+passes appear in `duplicates` and count once. Unlisted cases add no coverage.
+
+An approved exception adds a `waiver` string with a reason to the inventory
+entry. The output lists every waiver and whether it was needed. Exit 0 means
+`complete` or `complete_with_waivers`. Exit 1 lists `missing` cases. Exit 2
+indicates invalid input, including a duplicate inventory entry or a failed
+report. This check creates no receipt and makes no execution or release decision.
 
 ## Agent Readiness Audits
 
@@ -1793,7 +1852,7 @@ Use this when the user's LLM has already produced a plan and Snipara should enfo
 5. Before risky code changes, routes/services/jobs work, or any "what is missing" conclusion, run `snipara-companion code impact --changed-files <files...> --diff-summary "<change>"`. For an important symbol, run `snipara-companion code symbol-card --qualified-name <symbol>`.
 6. After compaction, first run `snipara-companion workflow resume --include-session-context`, then rerun `workflow judgment` to inspect the persisted card and `workflow phase-start <phase_id>` before editing again.
 7. For execution/test/debug/finalization that benefits from repeatable isolation, use Snipara Sandbox MCP `execute_python` from the AI client or standalone `snipara-sandbox run`. After material runtime progress, capture a resume-ready checkpoint with `snipara-companion workflow runtime-checkpoint <phase_id> --summary "<state>" --rehydrate-file <state.json>`.
-8. For scoped validation, use `snipara-sandbox validation run --scope` (Companion calls it directly); Companion must not spawn workers automatically.
+8. For scoped validation, use `snipara-companion validation run --scope <lot>` and pass the expected lot to `snipara-companion validation verify --scope <lot>` with the same request, store and returned run ID. Companion checks the run's local binding after Sandbox verifies the receipt. Omit the scope to read historical evidence without checking a lot. A phase outcome alone does not establish a lot match. Companion must not spawn workers automatically.
 9. End every phase with `snipara-companion workflow phase-commit <phase_id> --summary "<outcome>" --evidence "passed:<proof>" --files <files...>` when the phase produced concrete verification evidence.
 10. End the whole task with `snipara-companion final-commit --summary "<final outcome>" --why "<rationale>" --evidence "passed:<proof>" --risk "<remaining risk>" --next-step "<recommended follow-up>" --files <files...>`.
 

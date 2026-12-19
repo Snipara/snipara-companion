@@ -17,8 +17,24 @@ export function expectedSandboxScope(requestFile: string, scope: string): string
   return sandboxScopeIdentity(requestFile, scope).sha256;
 }
 
-export function sandboxScopeIdentity(requestFile: string, scope: string) {
-  if (!scope || Array.from(scope).length > 256) throw new Error("Explicit bounded scope required");
+/** Match Python's Unicode code point count in Sandbox v1. Never echo argv. */
+export function sandboxArgvError(argv: unknown): string | undefined {
+  if (!Array.isArray(argv) || !argv.length) return "Expected a nonempty argv array.";
+  if (argv.length > 128) return `argv has ${argv.length} arguments (limit 128).`;
+  const hint = "Move inline code to a reviewed script file in the snapshot.";
+  let total = 0;
+  for (const [index, arg] of argv.entries()) {
+    if (typeof arg !== "string") return `argv[${index}] must be a string.`;
+    if (!arg) return `argv[${index}] is empty.`;
+    if (arg.includes("\0")) return `argv[${index}] contains NUL.`;
+    const length = Array.from(arg).length;
+    if (length > 4096) return `argv[${index}] has ${length} Unicode code points (limit 4096). ${hint}`;
+    total += length;
+  }
+  if (total > 16384) return `argv has ${total} Unicode code points (limit 16384). ${hint}`;
+}
+
+function readSandboxRequest(requestFile: string) {
   const fd = openSync(
     requestFile,
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
@@ -35,7 +51,23 @@ export function sandboxScopeIdentity(requestFile: string, scope: string) {
   }
   const raw: unknown = JSON.parse(text);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("Invalid request");
-  const r = raw as Record<string, unknown>;
+  return raw as Record<string, unknown>;
+}
+
+/** Refine only a Sandbox argv rejection. Other errors retain their own diagnostics. */
+export function rejectedArgvError(requestFile: string | undefined, reason: unknown) {
+  if (!requestFile || typeof reason !== "string" ||
+      !reason.startsWith("Invalid validation request ") || !reason.includes("argv:")) return;
+  try {
+    return sandboxArgvError(readSandboxRequest(requestFile).argv);
+  } catch {
+    return undefined;
+  }
+}
+
+export function sandboxScopeIdentity(requestFile: string, scope: string) {
+  if (!scope || Array.from(scope).length > 256) throw new Error("Explicit bounded scope required");
+  const r = readSandboxRequest(requestFile);
   const known = new Set([
     "schema_version",
     "workspace",

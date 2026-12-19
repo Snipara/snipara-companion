@@ -4,19 +4,10 @@ const fs=require('node:fs');
 const cp=require('node:child_process');
 const crypto=require('node:crypto');
 const path=require('node:path');
-const Module=require('node:module');
-const ts=require('typescript');
+const {loadRuntimeSource}=require('./helpers/runtime-source.cjs');
 const {resolveCanonicalDocumentation}=require('./support/source-fixtures.js');
-function loadSource(filename, overrides={}) {
-  const loaded=new Module(filename,module);loaded.filename=filename;loaded.paths=module.paths;
-  const original=loaded.require.bind(loaded);
-  loaded.require=name=>Object.hasOwn(overrides,name)?overrides[name]:original(name);
-  loaded._compile(ts.transpileModule(fs.readFileSync(filename,'utf8'),{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText,filename);
-  return loaded.exports;
-}
-const checkpoint=loadSource(path.resolve(__dirname,'../src/session/checkpoint.ts'));
-const {projectSandboxEvidenceCard,previewSandboxValidationRequest}=loadSource(
-  path.resolve(__dirname,'../src/commands/sandbox-evidence-card.ts'),{'../session/checkpoint':checkpoint}
+const {projectSandboxEvidenceCard,previewSandboxValidationRequest}=loadRuntimeSource(
+  path.resolve(__dirname,'../src/commands/sandbox-evidence-card.ts')
 );
 const run='a'.repeat(32),request='b'.repeat(64),snapshot='c'.repeat(64),image='sha256:'+'d'.repeat(64);
 function verifier(valid=true,reasons=[]) { return {schema_version:'snipara.sandbox.validation.v1',run_id:run,valid,reasons,continuity:'historical_proof_only',receipt:{schema_version:'snipara.sandbox.validation.v1',run_id:run,status:'passed',exit_code:0,cleanup_complete:true,backend:'docker',request_sha256:request,snapshot:{sha256:snapshot},image_id:image,command_sha256:'e'.repeat(64)}}; }
@@ -123,6 +114,17 @@ test('card and request projections perform zero filesystem, network or process o
     projectSandboxEvidenceCard(verifier(),options());
     previewSandboxValidationRequest(JSON.stringify({workspace:'/reviewed',image,argv:['true']}));
   } finally {for(const [object,key,value] of originals)object[key]=value;}
+});
+
+test('request preview measures v1 argv in Unicode code points',()=>{
+  const preview = argv => previewSandboxValidationRequest(JSON.stringify({workspace:'/reviewed',image,argv}));
+  const limit = '🧪'.repeat(4096);
+  assert.equal(preview([limit]).validatedBySandbox,false);
+  assert.throws(()=>preview(['node','-e','x'.repeat(9408)]),/argv\[2\].*9408 Unicode code points.*4096.*reviewed script/);
+  assert.throws(()=>preview(['node','']),/argv\[1\].*empty/);
+  assert.throws(()=>preview(['node','x\0']),/argv\[1\].*NUL/);
+  assert.throws(()=>preview(Array(129).fill('x')),/129.*128/);
+  assert.throws(()=>preview(Array(5).fill('x'.repeat(4096))),/20480.*16384/);
 });
 
 test('documented example remains an explicit unqualified request template',()=>{

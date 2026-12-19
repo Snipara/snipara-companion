@@ -67,7 +67,7 @@ image preparation.
 ```sh
 snipara-sandbox validation gate --request reviewed-request.json --scope workflow:lot
 snipara-companion validation run --request reviewed-request.json --scope workflow:lot --store reviewed-store --no-reuse
-snipara-sandbox validation verify --request reviewed-request.json --run-id ACTUAL_RUN_ID --store reviewed-store
+snipara-companion validation verify --request reviewed-request.json --scope workflow:lot --run-id ACTUAL_RUN_ID --store reviewed-store
 ```
 
 Run the meaningful lint, type, package and installation checks required by the

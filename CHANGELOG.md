@@ -2,6 +2,13 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.8
+
+- Pass the original lot with `validation verify --scope` to check a scoped run. Older receipts remain readable without that option.
+- A scoped gate checks the coordination directory before launch. Use a separate writable directory for a read-only snapshot.
+- `validation cases` reconciles test profiles against an inventory. `validation manifest` summarizes the evidence and explains reuse mismatches. Sandbox still decides reuse. A reused response to `--no-reuse` now fails.
+- Failure diagnostics distinguish command errors from missing artifacts or other collection errors when the receipt provides enough information.
+
 ## 9.4.7
 
 What a reviewer needs, from what the repository already holds (sprints of 2026-12-15, after a study of pull requests that merged in minutes with nobody reading them):

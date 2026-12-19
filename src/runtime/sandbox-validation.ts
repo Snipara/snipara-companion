@@ -1,12 +1,15 @@
 /** Public Sandbox CLI adapter. No account, provider credentials or local fallback. */
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { gitState, CHECK_RECEIPT_SCHEMA } from "../commands/review";
-import { expectedSandboxScope, sandboxPath, sandboxScopeIdentity } from "./sandbox-identity";
+import { expectedSandboxScope, rejectedArgvError, sandboxPath, sandboxScopeIdentity } from "./sandbox-identity";
 import { managedValidationScope } from "../contracts/project-intelligence";
 import {
   resolveManagedToolchain,
   managedToolchainEnvironment,
   checkCoordinationDirectory,
+  ownedDirectory,
+  readOwnedFile,
   managedCoordinationRoot,
   assertManagedToolchainCompatibility,
   ManagedToolchainError,
@@ -14,11 +17,61 @@ import {
 } from "./managed-toolchain";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { immutableImageReference } from "../commands/sandbox-evidence-card";
 
 const DEFAULT_PROBE_TIMEOUT_SECONDS = 30;
 const MAX_PROBE_TIMEOUT_SECONDS = 60;
 const DIAGNOSTIC_CONTROL_GRACE_SECONDS = 30;
 const ADAPTER_STARTUP_ALLOWANCE_SECONDS = 10;
+
+// Sandbox 3.9 verifies the receipt but only its coordinated run observes the lot.
+// Keep a write-once local binding beside that receipt, outside the reuse index.
+function bindRunScope(
+  action: "run" | "verify",
+  options: { request?: string; scope?: string; store?: string },
+  result: Record<string, unknown>
+): "scope_unbound" | "scope_mismatch" | undefined {
+  try {
+    const receipt = action === "run" ? { ...result } : (result.receipt as Record<string, unknown>);
+    if (
+      typeof receipt.request_sha256 !== "string" ||
+      !/^[a-f0-9]{64}$/.test(receipt.request_sha256)
+    )
+      return "scope_unbound";
+    if (action === "run") {
+      const key = (receipt.work_reuse as Record<string, unknown>).key;
+      if (typeof key !== "string" || !/^[a-f0-9]{64}$/.test(key)) return "scope_unbound";
+      // These CLI-only fields are absent from the persisted Sandbox receipt.
+      delete receipt.work_reuse;
+      delete receipt.output_tail;
+      delete receipt.output_tail_truncated;
+    }
+    const directory = path.join(
+      sandboxPath(options.store ?? ".snipara/validation"),
+      String(result.run_id)
+    );
+    if (fs.realpathSync(directory) !== directory) return "scope_unbound";
+    ownedDirectory(directory, true);
+    const file = path.join(directory, "companion-scope.sha256");
+    const scope = expectedSandboxScope(options.request!, options.scope!);
+    // Both Sandbox CLI responses use sorted JSON keys. Bind the entire receipt,
+    // including the canonical request hash, and the original evidence location.
+    const digest = createHash("sha256")
+      .update(JSON.stringify([directory, scope, receipt]))
+      .digest("hex");
+    if (action === "run") {
+      try {
+        fs.writeFileSync(file, digest, { flag: "wx", mode: 0o600 });
+      } catch (error) {
+        if ((error as { code?: string }).code !== "EEXIST") throw error;
+      }
+    }
+    if (readOwnedFile(file, 64, true).toString() !== digest) return "scope_mismatch";
+    result.scope_sha256 = scope;
+  } catch {
+    return "scope_unbound";
+  }
+}
 
 function redactDiagnostic(value: string): string {
   return value
@@ -47,6 +100,77 @@ function sanitizeDiagnostics(value: Record<string, unknown>): Record<string, unk
     result.readiness = readiness;
   }
   return result;
+}
+
+/** Inspect the same paths for gate and scoped run. Only Sandbox creates state and takes locks. */
+function coordinationPreflight(
+  workspace: string,
+  options: { request?: string; store?: string; coordinationRoot?: string }
+) {
+  let request = options.request!;
+  let store = options.store ?? ".snipara/validation";
+  let root = options.coordinationRoot;
+  let failedCheck = "workspace";
+  const paths = () => ({
+    request: redactDiagnostic(request),
+    workspace: redactDiagnostic(workspace),
+    coordination_root: root === undefined ? undefined : redactDiagnostic(root),
+    store: redactDiagnostic(store),
+  });
+  try {
+    workspace = sandboxPath(workspace);
+    if (fs.realpathSync(workspace) !== workspace) throw new Error("Invalid workspace path");
+    failedCheck = "coordination_root";
+    if (root !== undefined) root = sandboxPath(root);
+    failedCheck = "request";
+    request = root ? sandboxPath(request) : path.resolve(request);
+    if (root && !request.startsWith(root + path.sep)) throw new Error("Request outside root");
+    failedCheck = "store";
+    store = sandboxPath(store);
+    // Sandbox permits the operator root itself as a store, but never the input itself.
+    if (store === workspace || (root && store !== root && !store.startsWith(root + path.sep)))
+      throw new Error("Invalid store location");
+    // Sandbox creates missing directories but refuses links at any depth.
+    let parent = path.parse(store).root;
+    for (const part of store.slice(parent.length).split(path.sep)) {
+      const child = path.join(parent, part);
+      const entry = fs.lstatSync(child, { throwIfNoEntry: false });
+      if (!entry) break;
+      if (!entry.isDirectory()) throw new Error("Invalid evidence directory");
+      parent = child;
+    }
+    fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
+    failedCheck = "coordination_root";
+    const directory = managedCoordinationRoot(workspace, root, {}, workspace);
+    if (root && directory !== root) throw new Error("Invalid coordination path");
+    root = directory;
+    checkCoordinationDirectory(root);
+    return { ...paths(), ready: true };
+  } catch {
+    return { ...paths(), ready: false, failed_check: failedCheck };
+  }
+}
+
+function coordinationBlocked(
+  preflight: ReturnType<typeof coordinationPreflight>,
+  gate?: Record<string, unknown>
+) {
+  return {
+    exitCode: 2,
+    result: sanitizeDiagnostics({
+      status: "validation_reuse_needs_review",
+      stage: "coordination_preflight",
+      reason_code: "coordination_unavailable",
+      reason:
+        "Keep the snapshot read-only. Use the same writable --coordination-root and --store for gate and run. The root must contain the request, workspace and store, with private, owned reuse state.",
+      coordination_preflight: preflight,
+      ...(gate
+        ? { readiness: gate.readiness, scope_sha256: gate.scope_sha256 }
+        : { work_reuse: { state: "needs_review" } }),
+      execution_authorized_by_gate: false,
+      sandbox_used: false,
+    }),
+  };
 }
 
 export const sandboxUnavailable = {
@@ -80,6 +204,41 @@ function validChoice(value: unknown, scope: unknown): boolean {
     v.created_at < v.expires_at &&
     v.expires_at - v.created_at <= 86401
   );
+}
+
+// The stage is the last phase entered. A command can fail before collection and cleanup.
+function sandboxFailure(value: unknown, runId: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const receipt = value as Record<string, unknown>;
+  const { status, exit_code } = receipt;
+  if (
+    receipt.schema_version !== "snipara.sandbox.validation.v1" ||
+    receipt.run_id !== runId ||
+    typeof status !== "string" ||
+    ["preparing", "running", "passed"].includes(status)
+  ) return;
+  const causes: string[] = [];
+  if (status === "failed" || (Number.isInteger(exit_code) && exit_code !== 0))
+    causes.push("command_failed");
+  if (status === "timeout") causes.push("execution_timeout");
+  if (status === "cancelled") causes.push("execution_cancelled");
+  if (status === "interrupted") causes.push("interrupted");
+  if (status === "environment_incompatible") causes.push("requirements_unsatisfied");
+  if (status === "error") causes.push("validation_error");
+  if (status === "collection_error" || receipt.log_error) causes.push("output_collection_failed");
+  if (status === "artifact_error" || receipt.artifact_error) causes.push("artifact_collection_failed");
+  if (status === "cleanup_failed" || receipt.cleanup_error || receipt.cleanup_complete === false)
+    causes.push("cleanup_failed");
+  const [primary, ...secondary] = causes;
+  if (!primary) return;
+
+  // Untrusted output can supply a mount hint only. Keep paths and excerpts out of the summary.
+  const line = [receipt.output_tail, receipt.error, receipt.log_error, receipt.artifact_error]
+    .filter((text): text is string => typeof text === "string")
+    .flatMap((text) => text.slice(-2000).split("\n"))
+    .find((text) => /\bENOSPC\b|No space left on device/i.test(text));
+  const mount = line?.match(/(?:^|[\s'"])(\/dev\/shm|\/tmp|\/work)(?=\/|[\s'":]|$)/)?.[1];
+  return { primary, secondary, ...(line && { storage_hint: { code: "ENOSPC", mount } }) };
 }
 
 export async function invokeSandboxValidation(
@@ -124,6 +283,10 @@ export async function invokeSandboxValidation(
           managedToolchainEnvironment(managed),
           15_000
         );
+        if (inspected.status !== 0) {
+          const reason = rejectedArgvError(options.request, inspected.stderr);
+          if (reason) throw new Error(reason);
+        }
         const value: unknown = JSON.parse(inspected.stdout);
         if (inspected.status !== 0 || !value || typeof value !== "object" || Array.isArray(value))
           throw new Error("Invalid canonical inspection");
@@ -146,7 +309,10 @@ export async function invokeSandboxValidation(
         );
         options = {
           ...options,
-          scope: options.scope ?? managedValidationScope(inspection.request_sha256),
+          scope:
+            action === "verify"
+              ? options.scope
+              : options.scope ?? managedValidationScope(inspection.request_sha256),
           store: options.store ?? path.join(root, ".snipara", "validation"),
           coordinationRoot: ["run", "gate"].includes(action) ? root : undefined,
         };
@@ -195,7 +361,9 @@ export async function invokeSandboxValidation(
     (options.noReuse && (action !== "run" || !options.scope?.trim())) ||
     (options.coordinationRoot !== undefined &&
       (!["run", "gate"].includes(action) || !options.scope?.trim())) ||
-    (action === "run" && options.scope !== undefined && !options.scope.trim())
+    (["run", "verify"].includes(action) &&
+      options.scope !== undefined &&
+      (!options.scope.trim() || Array.from(options.scope).length > 256))
   ) {
     return {
       exitCode: 2,
@@ -204,7 +372,7 @@ export async function invokeSandboxValidation(
         stage: "adapter_input",
         reason_code: "explicit_scope_required",
         reason:
-          "Use --coordination-root on gate or run and --no-reuse only on run with an explicit scope.",
+          "Use a nonblank scope of up to 256 characters. --coordination-root applies to gate or run and --no-reuse only to run with an explicit scope.",
       },
     };
   }
@@ -338,6 +506,11 @@ export async function invokeSandboxValidation(
     try {
       requestText = fs.readFileSync(options.request, "utf8");
       const request = JSON.parse(requestText);
+      // Sandbox rejects a mutable image before coordination. Preserve that diagnostic.
+      if (scoped && immutableImageReference(request.image) && path.isAbsolute(request.workspace)) {
+        const preflight = coordinationPreflight(request.workspace, options);
+        if (!preflight.ready) return coordinationBlocked(preflight);
+      }
       workspace = fs.realpathSync(request.workspace);
       profile = typeof request.profile === "string" ? request.profile : "python";
       candidate = gitState(workspace, { untracked: true });
@@ -467,6 +640,10 @@ export async function invokeSandboxValidation(
       ((result.status === "validation_in_progress" && workReuse?.state === "in_progress") ||
         (result.status === "validation_reuse_needs_review" && workReuse?.state === "needs_review"))
     ) {
+      if (result.reason_code === "request_invalid") {
+        const reason = rejectedArgvError(options.request, workReuse.reason);
+        if (reason) result.reason = reason;
+      }
       return { exitCode: 2, result: sanitizeDiagnostics(result) };
     }
     if (
@@ -476,6 +653,17 @@ export async function invokeSandboxValidation(
         !["executed", "reused", "needs_review"].includes(workReuse.state))
     )
       throw new Error("Invalid validation reuse metadata");
+    if (scoped && options.noReuse && workReuse?.state === "reused") {
+      return {
+        exitCode: 2,
+        result: sanitizeDiagnostics({
+          ...result,
+          status: "validation_reuse_needs_review",
+          reason_code: "fresh_execution_required",
+          reason: "Sandbox returned reused evidence for --no-reuse. Check the original run before retrying.",
+        }),
+      };
+    }
     const schema = result.schema_version === "snipara.sandbox.validation.v1";
     const binding = ["gate", "choose"].includes(action)
       ? sandboxScopeIdentity(options.request!, options.scope!)
@@ -541,40 +729,9 @@ export async function invokeSandboxValidation(
                   typeof result.cleanup_complete === "boolean";
     if (!valid) throw new Error("Unsupported Sandbox response schema");
     if (action === "gate" && binding && result.status === "sandbox_ready") {
-      try {
-        const root =
-          options.coordinationRoot === undefined ? undefined : sandboxPath(options.coordinationRoot);
-        const store = sandboxPath(options.store ?? ".snipara/validation");
-        if (
-          root &&
-          (!sandboxPath(options.request!).startsWith(root + path.sep) || !store.startsWith(root + path.sep))
-        )
-          throw new Error("Request or store outside coordination root");
-        // Sandbox creates missing directories but refuses links at any depth.
-        let parent = path.parse(store).root;
-        for (const part of store.slice(parent.length).split(path.sep)) {
-          const child = path.join(parent, part);
-          const entry = fs.lstatSync(child, { throwIfNoEntry: false });
-          if (!entry) break;
-          if (!entry.isDirectory()) throw new Error("Invalid evidence directory");
-          parent = child;
-        }
-        fs.accessSync(parent, fs.constants.W_OK | fs.constants.X_OK);
-        checkCoordinationDirectory(binding.workspace, root);
-      } catch {
-        return {
-          exitCode: 2,
-          result: {
-            status: "validation_reuse_needs_review",
-            stage: "coordination_preflight",
-            reason_code: "coordination_unavailable",
-            reason: "Select a writable --coordination-root containing the request, workspace and --store with private, owned reuse state.",
-            scope_sha256: binding.sha256,
-            execution_authorized_by_gate: false,
-            sandbox_used: false,
-          },
-        };
-      }
+      const preflight = coordinationPreflight(binding.workspace, options);
+      if (!preflight.ready) return coordinationBlocked(preflight, result);
+      result.coordination_preflight = preflight;
     }
     const failed =
       result.status === "needs_user_choice" ||
@@ -582,6 +739,22 @@ export async function invokeSandboxValidation(
       (action === "diagnose" && result.ready !== true) ||
       (action === "run" && !validVerifiedReceipt(result, String(result.run_id))) ||
       (scoped && workReuse?.state === "needs_review");
+    if (options.scope && (action === "run" || action === "verify") && !failed && child.status === 0) {
+      const reason = bindRunScope(action, options, result);
+      if (reason) {
+        result.reason_code = reason;
+        result.reason =
+          "Use the original Companion run scope and store. Without a binding, omit --scope only for historical inspection.";
+        if (action === "verify") {
+          return {
+            exitCode: 2,
+            result: sanitizeDiagnostics({ ...result, valid: false, reasons: [reason] }),
+          };
+        }
+        // Keep a successful older run readable, but never accept a conflicting binding.
+        if (reason === "scope_mismatch") return { exitCode: 2, result: sanitizeDiagnostics(result) };
+      }
+    }
     if (
       action === "run" &&
       !failed &&
@@ -634,6 +807,10 @@ export async function invokeSandboxValidation(
         /* The run remains valid, but without a binding it is not a commit check. */
       }
     }
+    if (["run", "status", "verify"].includes(action)) {
+      const failure = sandboxFailure(action === "verify" ? result.receipt : result, result.run_id);
+      if (failure) result.failure = failure;
+    }
     return { exitCode: failed ? 2 : (child.status ?? 2), result: sanitizeDiagnostics(result) };
   } catch {
     if (scoped)
@@ -651,7 +828,8 @@ export async function invokeSandboxValidation(
         },
       };
     // Sandbox ran and answered with an error: that is not an absent Sandbox.
-    const stderr = child.stderr ? redactDiagnostic(child.stderr) : "";
+    const stderr = rejectedArgvError(options.request, child.stderr) ??
+      (child.stderr ? redactDiagnostic(child.stderr) : "");
     if (child.status !== 0 && stderr) {
       const optionRejected =
         /\b(?:no such option|unsupported option|unrecognized arguments?|unknown option)\b/i.test(

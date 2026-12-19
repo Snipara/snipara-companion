@@ -1,6 +1,7 @@
 /** Pure Sandbox request preparation/discovery. This path never authorizes execution. */
 import path from 'node:path';
 import {executeBounded} from '../runtime/sandbox-validation';
+import {sandboxArgvError, rejectedArgvError} from '../runtime/sandbox-identity';
 import {resolveManagedToolchain, managedToolchainEnvironment, assertManagedToolchainCompatibility, ManagedToolchainError} from '../runtime/managed-toolchain';
 import * as fs from 'node:fs';
 
@@ -31,7 +32,8 @@ export async function validationMetadata(
     }
   }
   if (action === 'prepare' && options.command?.length) {
-    if (options.command.length > 128 || options.command.some(v => !v || v.includes('\0') || v.length > 4096)) throw new Error('Invalid command arguments.');
+    const error = sandboxArgvError(options.command);
+    if (error) throw new Error(error);
     args.push('--', ...options.command);
   }
   let selected: ReturnType<typeof resolveManagedToolchain>;
@@ -50,6 +52,10 @@ export async function validationMetadata(
   for (const key of ['PATH', 'HOME', 'TMPDIR', 'LANG', 'LC_ALL']) if (process.env[key]) env[key] = process.env[key];
   try {
     const response = await executeBounded(selected?.components.sandbox.command || options.sandboxCommand || 'snipara-sandbox', args, env, 15_000);
+    if (action === 'inspect' && response.status !== 0) {
+      const reason = rejectedArgvError(options.request, response.stderr);
+      if (reason) return {exitCode: 2, result: {status: 'invalid_request', execution_authorized: false, reason}};
+    }
     const value: unknown = JSON.parse(response.stdout);
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid metadata response.');
     const result = value as Record<string, unknown>;
