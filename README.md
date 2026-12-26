@@ -246,3 +246,12 @@ Pre-commit collaboration checks use the selected staged index, including linked
 worktrees. Memory Guard passes docs-only changes and unavailable guidance; strict
 destructive-action and contradiction confirmation rules remain in force. Failed
 hook steps identify themselves on stderr. See [full reference](docs/FULL_REFERENCE.md).
+
+With a key that can read the project but cannot write to it, `collaboration claim`
+skips the hosted lease and exits 0, so git hooks keep working. The server still
+evaluates `collaboration guard` and stores no guard event; a blocking finding still
+fails it. `collaboration release` reports the refusal and exits 2.
+
+Hooks installed with 9.4.8 or older abort the commit for a read-only key once the
+hosted API enforces write access. Upgrading fixes it, or set
+`SNIPARA_COLLABORATION_GUARD=0` for one command.

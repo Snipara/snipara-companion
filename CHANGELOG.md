@@ -2,6 +2,11 @@
 
 Release notes for `snipara-companion`, newest first.
 
+## 9.4.9
+
+- A key that can read a project but cannot write to it no longer breaks git hooks: `collaboration claim` skips the hosted lease and exits 0. The server still evaluates `collaboration guard` and stores no guard event, so a teammate's blocking lease still fails it. `collaboration release` reports the refusal and exits 2.
+- Hooks installed with 9.4.8 or older abort the commit for a read-only key once the hosted API enforces write access. Upgrading fixes it, or set `SNIPARA_COLLABORATION_GUARD=0` for one command.
+
 ## 9.4.8
 
 - Pass the original lot with `validation verify --scope` to check a scoped run. Older receipts remain readable without that option.

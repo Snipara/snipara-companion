@@ -1735,6 +1735,40 @@ globalThis.fetch = async (url, init) => {
   assert.doesNotMatch(runCli(args, options).stderr, /Shared actor lease release failed/);
 });
 
+test("legacy migration with a read-only key does not suggest a release that would be refused", (t) => {
+  const { dir, sibling } = identityRepository(t);
+  const preloadPath = writeHostedCollaborationPreload(dir);
+  fs.appendFileSync(
+    preloadPath,
+    `
+const originalFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (init?.method === 'PATCH') {
+    return { ok: false, status: 403, statusText: 'Refused', json: async () => ({ error: { code: 'PROJECT_WRITE_REQUIRED' } }) };
+  }
+  return originalFetch(url, init);
+};
+`
+  );
+  const state = createEmptyCollaborationState();
+  state.actorId = "session_1";
+  state.leases = [{ id: "legacy", status: "ACTIVE", mode: "ADVISORY", resources: [] }];
+  saveCollaborationState(state, sibling);
+  const result = runCli(["collab", "start", "--files", "example.ts", "--json"], {
+    cwd: sibling,
+    env: hostedEnv({ SNIPARA_AGENT_ID: "" }),
+    nodeArgs: ["-r", preloadPath],
+  });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(
+    result.stderr,
+    /Shared actor lease release refused \(legacy\): this key is read-only on this project; the shared-actor lease stays until it expires or an admin overrides it\./
+  );
+  assert.match(result.stderr, /Released 0 of 1 leases recorded under the shared actor/);
+  assert.doesNotMatch(result.stderr, /collab release --lease-id/);
+  assert.equal(JSON.parse(result.stdout).state.leases[0].status, "ACTIVE");
+});
+
 test("a linked worktree heartbeats and releases its actor-less leases under their legacy owner", (t) => {
   const { dir, sibling } = identityRepository(t);
   const preloadPath = writeHostedCollaborationPreload(dir);
@@ -2116,4 +2150,150 @@ test("pre-push guard counts a file only an unpushed merge commit changed (Codex 
     "side.md",
     "sub/first.md",
   ]);
+});
+
+// Writes are refused as SNIPARA_TEST_WRITE_REFUSAL says ("status:code"). With
+// SNIPARA_TEST_UNSTORED_GUARD set, the guard answers 200 with that decision and persisted:false.
+function writeRefusingCollaborationPreload(dir) {
+  const preloadPath = path.join(dir, "collaboration-refusing-preload.js");
+  fs.writeFileSync(
+    preloadPath,
+    [
+      "const fs = require('node:fs');",
+      "globalThis.fetch = async (url, init = {}) => {",
+      "  const path = new URL(String(url)).pathname;",
+      "  const body = init.body ? JSON.parse(init.body) : {};",
+      "  const logPath = process.env.SNIPARA_TEST_COLLAB_LOG;",
+      "  if (logPath) fs.appendFileSync(logPath, `${JSON.stringify({ path, method: init.method, body })}\\n`, 'utf8');",
+      "  const decision = process.env.SNIPARA_TEST_UNSTORED_GUARD;",
+      "  if (decision && path.endsWith('/collaboration/guard')) {",
+      "    const resources = [...(body.resources || []), ...(body.files || []).map((file) => ({ kind: 'FILE', id: file, sourcePath: file }))];",
+      "    const conflicts = decision === 'BLOCKED' ? [{ code: 'hard_block_lease_overlap', decision, severity: 'CRITICAL', resource: resources[0], reason: 'Teammate holds a hard block.', recommendedAction: 'Wait for release.' }] : [];",
+      "    const evaluation = { decision, severity: decision === 'BLOCKED' ? 'CRITICAL' : 'INFO', evaluatedAt: '2026-06-09T12:02:00.000Z', resources, conflicts, recommendedActions: [] };",
+      "    return { ok: true, status: 200, statusText: 'OK', json: async () => ({ success: true, data: { resources, evaluation, guardEvent: null, persisted: false } }) };",
+      "  }",
+      "  const [status, code] = process.env.SNIPARA_TEST_WRITE_REFUSAL.split(':');",
+      "  return { ok: false, status: Number(status), statusText: 'Refused', json: async () => ({ error: { code, message: 'Refused.' } }) };",
+      "};",
+      "",
+    ].join("\n"),
+    "utf8"
+  );
+  return preloadPath;
+}
+
+const READ_ONLY_REFUSAL = "403:PROJECT_WRITE_REQUIRED";
+
+function runRefusedCli(
+  t,
+  args,
+  { refusal = READ_ONLY_REFUSAL, unstoredGuard, json = true } = {}
+) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "snipara-collaboration-read-only-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(dir, "package.json"), "{}", "utf8");
+  const preloadPath = writeRefusingCollaborationPreload(dir);
+  const logPath = path.join(dir, "collab-log.jsonl");
+  const cliArgs = ["collaboration", ...args, "--actor-id", "agent_1"];
+  if (json) cliArgs.push("--json");
+  const result = runCli(cliArgs, {
+    cwd: dir,
+    env: hostedEnv({
+      SNIPARA_TEST_COLLAB_LOG: logPath,
+      SNIPARA_TEST_WRITE_REFUSAL: refusal,
+      ...(unstoredGuard ? { SNIPARA_TEST_UNSTORED_GUARD: unstoredGuard } : {}),
+    }),
+    nodeArgs: ["-r", preloadPath],
+  });
+  const requests = fs.existsSync(logPath)
+    ? fs.readFileSync(logPath, "utf8").trim().split("\n").map(JSON.parse)
+    : [];
+  return { dir, result, requests };
+}
+
+const CLAIM_SKIPPED_LINE =
+  /Snipara collaboration claim skipped: this key can read the project but cannot write to it\./;
+const RELEASE_REFUSED_LINE =
+  /Snipara collaboration release refused: this key can read the project but cannot write to it; the hosted lease stays until it expires or an admin overrides it\./;
+const UNSTORED_GUARD_LINE =
+  /Evaluated without storing a guard event: this key cannot write to the project\./;
+
+test("claim with a read-only key is skipped with exit 0 and stores no lease", (t) => {
+  const { dir, result } = runRefusedCli(t, ["claim", "--files", "src/index.ts"]);
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.match(result.stderr, CLAIM_SKIPPED_LINE);
+  const payload = JSON.parse(result.stdout);
+  assert.equal(payload.hosted.status, "skipped");
+  assert.equal(payload.hosted.reason, "read_only");
+  assert.equal(payload.hosted.error, "HTTP 403: Refused");
+  assert.deepEqual(loadCollaborationState(dir).leases, []);
+});
+
+for (const refusal of ["403:FORBIDDEN", "500:PROJECT_WRITE_REQUIRED"]) {
+  test(`claim still exits 2 when refused with ${refusal}`, (t) => {
+    const { result } = runRefusedCli(t, ["claim", "--files", "src/index.ts"], { refusal });
+
+    assert.equal(result.status, 2, result.stderr || result.stdout);
+    assert.doesNotMatch(result.stderr, CLAIM_SKIPPED_LINE);
+    assert.equal(JSON.parse(result.stdout).hosted.status, "error");
+  });
+}
+
+test("release with a read-only key is refused with exit 2", (t) => {
+  const { result } = runRefusedCli(t, ["release", "--lease-id", "lease_1"]);
+
+  assert.equal(result.status, 2, result.stderr || result.stdout);
+  assert.match(result.stderr, RELEASE_REFUSED_LINE);
+  assert.equal(JSON.parse(result.stdout).hosted.reason, "read_only");
+});
+
+test("release still exits 2 on another hosted failure", (t) => {
+  const { result } = runRefusedCli(t, ["release", "--lease-id", "lease_1"], {
+    refusal: "403:FORBIDDEN",
+  });
+
+  assert.equal(result.status, 2, result.stderr || result.stdout);
+  assert.doesNotMatch(result.stderr, RELEASE_REFUSED_LINE);
+  assert.equal(JSON.parse(result.stdout).hosted.status, "error");
+});
+
+test("a guard refused as read-only is not retried and ends like any hosted error", (t) => {
+  const { result, requests } = runRefusedCli(t, ["guard", "--files", "src/index.ts", "--enforce"]);
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.equal(JSON.parse(result.stdout).hosted.status, "error");
+  assert.equal(requests.length, 1);
+});
+
+test("a BLOCKED evaluation that was not stored still exits 2 and says so", (t) => {
+  const { result } = runRefusedCli(t, ["guard", "--files", "src/index.ts", "--enforce"], {
+    unstoredGuard: "BLOCKED",
+    json: false,
+  });
+
+  assert.equal(result.status, 2, result.stderr || result.stdout);
+  assert.match(result.stdout, UNSTORED_GUARD_LINE);
+});
+
+test("a --no-persist guard does not report that nothing was stored", (t) => {
+  const { result } = runRefusedCli(t, ["guard", "--files", "src/index.ts", "--no-persist"], {
+    unstoredGuard: "CLEAR",
+    json: false,
+  });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.doesNotMatch(result.stdout, UNSTORED_GUARD_LINE);
+});
+
+test("start with a read-only key reports a skip, not an error", (t) => {
+  const { result } = runRefusedCli(t, ["start", "--files", "src/index.ts"]);
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const { hosted } = JSON.parse(result.stdout);
+  assert.deepEqual(hosted, {
+    status: "skipped",
+    reason: "read_only",
+    error: "HTTP 403: Refused",
+  });
 });

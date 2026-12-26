@@ -1255,6 +1255,8 @@ export interface CollaborationGuardResponse {
   resources: CollaborationResource[];
   evaluation: CollaborationGuardEvaluation;
   guardEvent: Record<string, unknown> | null;
+  /** False when the server evaluated without storing. Older servers do not send it. */
+  persisted?: boolean;
 }
 
 export interface ApiKeyProjectSummary {
@@ -1486,6 +1488,21 @@ function connectionProbeFailure(error: unknown, tool: string): ConnectionProbeRe
   };
 }
 
+/** The hosted refusal of a write to a credential that can only read the project. */
+export class ProjectWriteRequiredError extends Error {}
+
+async function isProjectWriteRefusal(response: Response): Promise<boolean> {
+  if (response.status !== 403) {
+    return false;
+  }
+  try {
+    const body = (await response.json()) as { error?: { code?: unknown } } | null;
+    return body?.error?.code === "PROJECT_WRITE_REQUIRED";
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Snipara API Client - Uses MCP JSON-RPC protocol
  */
@@ -1585,6 +1602,11 @@ export class RLMClient {
         },
         projectIdentifier
       );
+
+      // Read the refusal body while the request timeout still applies.
+      if (await isProjectWriteRefusal(response)) {
+        throw new ProjectWriteRequiredError(`HTTP ${response.status}: ${response.statusText}`);
+      }
 
       clearTimeout(timeoutId);
 

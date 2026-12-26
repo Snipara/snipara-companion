@@ -22,6 +22,7 @@ import {
 } from "./code";
 import {
   createClient,
+  ProjectWriteRequiredError,
   type CollaborationActorPayload,
   type CollaborationActorType,
   type CollaborationConflict,
@@ -170,6 +171,8 @@ interface HostedAttempt<T> {
   status: "skipped" | "ok" | "error";
   data?: T;
   error?: string;
+  /** Set when the hosted project refused a write because the key can only read it. */
+  reason?: "read_only";
 }
 
 export interface WorkflowCollaborationStartOptions {
@@ -615,7 +618,12 @@ export async function collaborationClaimCommand(
   );
   saveCollaborationState(state, context.rootDir);
 
-  if (hosted.status !== "ok") {
+  if (hosted.reason === "read_only") {
+    // The pre-commit hook aborts the commit on a non-zero exit.
+    console.error(
+      "Snipara collaboration claim skipped: this key can read the project but cannot write to it."
+    );
+  } else if (hosted.status !== "ok") {
     process.exitCode = 2;
   }
 
@@ -926,6 +934,15 @@ export async function collaborationGuardCommand(
     options.json,
     options.verbose
   );
+  // Printed here, not with the result, so the quiet "go" output carries it too.
+  if (
+    !options.json &&
+    options.persist !== false &&
+    hosted.status === "ok" &&
+    hosted.data?.persisted === false
+  ) {
+    console.log("Evaluated without storing a guard event: this key cannot write to the project.");
+  }
 }
 
 export function buildCollaborationHooksInstallPlan(
@@ -1054,6 +1071,11 @@ export async function collaborationReleaseCommand(
   state.updatedAt = now;
   saveCollaborationState(state, context.rootDir);
 
+  if (hosted.reason === "read_only") {
+    console.error(
+      "Snipara collaboration release refused: this key can read the project but cannot write to it; the hosted lease stays until it expires or an admin overrides it."
+    );
+  }
   if (hosted.status !== "ok") {
     process.exitCode = 2;
   }
@@ -1230,6 +1252,12 @@ function createHostedClient(context: ResolvedCollaborationContext) {
   return createClient(15000, { cwd: context.rootDir });
 }
 
+function failedHostedWrite<T>(error: unknown): HostedAttempt<T> {
+  return error instanceof ProjectWriteRequiredError
+    ? { status: "skipped", reason: "read_only", error: formatError(error) }
+    : { status: "error", error: formatError(error) };
+}
+
 // Hosted older servers lowercase SYMBOL ids. Keep the requested spelling locally.
 function restoreRequestedSymbolIds(
   data: CollaborationSessionResponse | CollaborationLeaseResponse,
@@ -1290,7 +1318,7 @@ async function maybeStartHostedSession(
     restoreRequestedSymbolIds(data, input.resources ?? []);
     return { status: "ok", data };
   } catch (error) {
-    return { status: "error", error: formatError(error) };
+    return failedHostedWrite(error);
   }
 }
 
@@ -1323,7 +1351,7 @@ async function maybeCreateHostedLeases(
     restoreRequestedSymbolIds(data, input.resources ?? []);
     return { status: "ok", data };
   } catch (error) {
-    return { status: "error", error: formatError(error) };
+    return failedHostedWrite(error);
   }
 }
 
@@ -1412,6 +1440,7 @@ async function migrateSharedActorLeases(
     (lease) => lease.status === "ACTIVE" && !lease.actorId && !lease.id.startsWith("local:")
   );
   const failed: string[] = [];
+  let refused = 0;
   for (const lease of leases) {
     try {
       await client.updateCollaborationLease(lease.id, {
@@ -1421,8 +1450,16 @@ async function migrateSharedActorLeases(
       });
       lease.status = "RELEASED";
     } catch (error) {
-      failed.push(lease.id);
-      console.error(`Shared actor lease release failed (${lease.id}): ${formatError(error)}`);
+      if (error instanceof ProjectWriteRequiredError) {
+        // Releasing it by hand would be refused too, so it is not listed with the failures.
+        refused += 1;
+        console.error(
+          `Shared actor lease release refused (${lease.id}): this key is read-only on this project; the shared-actor lease stays until it expires or an admin overrides it.`
+        );
+      } else {
+        failed.push(lease.id);
+        console.error(`Shared actor lease release failed (${lease.id}): ${formatError(error)}`);
+      }
     }
   }
   state.actorId = context.actor.actorId;
@@ -1430,7 +1467,7 @@ async function migrateSharedActorLeases(
   saveCollaborationState(state, context.rootDir);
   if (leases.length)
     console.error(
-      `Released ${leases.length - failed.length} of ${leases.length} leases recorded under the shared actor before per-worktree identities${failed.length ? `; release the rest with: snipara-companion collab release ${failed.map((id) => `--lease-id ${id}`).join(" ")}` : ""}`
+      `Released ${leases.length - failed.length - refused} of ${leases.length} leases recorded under the shared actor before per-worktree identities${failed.length ? `; release the rest with: snipara-companion collab release ${failed.map((id) => `--lease-id ${id}`).join(" ")}` : ""}`
     );
 }
 
@@ -1455,7 +1492,7 @@ async function heartbeatHostedLeases(
     );
     return { status: "ok", data };
   } catch (error) {
-    return { status: "error", error: formatError(error) };
+    return failedHostedWrite(error);
   }
 }
 
@@ -1482,7 +1519,7 @@ async function releaseHostedLeases(
     );
     return { status: "ok", data };
   } catch (error) {
-    return { status: "error", error: formatError(error) };
+    return failedHostedWrite(error);
   }
 }
 
@@ -2512,7 +2549,11 @@ function printCollaborationResult(
   }
 
   if (hosted?.status === "skipped") {
-    console.log("Hosted collaboration: skipped (no API key configured)");
+    console.log(
+      hosted.reason === "read_only"
+        ? "Hosted collaboration: skipped (this key can read the project but cannot write to it)"
+        : "Hosted collaboration: skipped (no API key configured)"
+    );
   } else if (hosted?.status === "error") {
     console.log(`Hosted collaboration unavailable: ${hosted.error}`);
   } else if (hosted?.status === "ok") {
